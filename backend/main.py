@@ -20,7 +20,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -158,6 +158,7 @@ class ExecuteRequest(BaseModel):
     inputSpecs: List[ComponentSpec] = Field(default_factory=list, max_length=32)
     outputSpecs: List[ComponentSpec] = Field(default_factory=list, max_length=16)
     packages: List[str] = Field(default_factory=list, max_length=8)
+    executionMode: Literal["interface", "script"] = "interface"
     userScope: Optional[str] = Field(default=None, max_length=128)
     isPublicDemo: bool = False
 
@@ -362,6 +363,7 @@ def execute_code(
             timeout_sec=EXECUTION_TIMEOUT_SEC,
             is_public_demo=req.isPublicDemo,
             packages=req.packages if not req.isPublicDemo else [],
+            execution_mode="interface" if req.isPublicDemo else getattr(req, "executionMode", "interface"),
             user_scope="public" if req.isPublicDemo else _hash_user_scope(req.userScope),
         )
     finally:

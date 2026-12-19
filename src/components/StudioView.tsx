@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   Check,
+  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -20,6 +22,7 @@ import {
 import { PythonCodeEditor } from './PythonCodeEditor';
 import { LiveDemoRunner } from './LiveDemoRunner';
 import { getAuthBearerHeader } from '../lib/firebase';
+import { executePythonCode } from '../services/executionService';
 import {
   createRevision,
   generateSlug,
@@ -98,6 +101,8 @@ export function StudioView({
   const [inspectReport, setInspectReport] = useState<string>('');
   const [running, setRunning] = useState(false);
   const [execResult, setExecResult] = useState<ExecutionResult | null>(null);
+  const [runningEditor, setRunningEditor] = useState(false);
+  const [editorResult, setEditorResult] = useState<ExecutionResult | null>(null);
   const [verifyingE2B, setVerifyingE2B] = useState(false);
   const [verifyNotice, setVerifyNotice] = useState('');
 
@@ -133,6 +138,7 @@ export function StudioView({
     setSlug(project.publicSlug || generateSlug(project.name));
     setEnabled(project.isPublished);
     setExecResult(null);
+    setEditorResult(null);
     setInspectReport('');
     setSaveNotice('');
     setShareNotice('');
@@ -233,58 +239,68 @@ export function StudioView({
     }
   };
 
+  const getExecutionDisabledReason = (): string => {
+    if (!health) return 'Checking E2B sandbox backend status...';
+    if (health.remoteReachable === false) {
+      return 'The execution backend is currently unreachable or waking up. E2B execution will unlock once it responds healthy.';
+    }
+    if (!health.e2bSdkInstalled || !health.e2bConfigured) {
+      return 'E2B sandbox is not yet configured on the deployed Render backend. Redeploy backend/ with E2B_API_KEY configured.';
+    }
+    if (health.e2bProbeStatus === 'failed') {
+      return `E2B health probe failed: ${health.e2bProbeError || 'Unable to create a sandbox right now.'}`;
+    }
+    return 'E2B Python execution is currently disabled on the backend. Set PYTHON_EXECUTION_ENABLED=true once E2B verification passes.';
+  };
+
+  const handleRunEditorCode = async () => {
+    if (health?.executionReady !== true) {
+      setEditorResult({
+        ok: false,
+        engine: 'e2b',
+        errorType: 'ExecutionUnavailable',
+        error: getExecutionDisabledReason(),
+      });
+      return;
+    }
+    if (!pythonCode.trim()) {
+      setEditorResult({
+        ok: false,
+        engine: 'e2b',
+        errorType: 'ValidationError',
+        error: 'Enter Python source code in the editor before clicking Run Code.',
+      });
+      return;
+    }
+    setRunningEditor(true);
+    setEditorResult(null);
+    try {
+      const data = await executePythonCode({
+        code: pythonCode,
+        inputs: [],
+        projectId: project.id,
+        executionMode: 'script',
+      });
+      setEditorResult(data);
+    } finally {
+      setRunningEditor(false);
+    }
+  };
+
   const handleRunPrediction = async (inputValues: unknown[]): Promise<ExecutionResult> => {
     setRunning(true);
     setExecResult(null);
     try {
-      const authHeaders = await getAuthBearerHeader();
-      const resp = await fetch('/api/python/execute', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...authHeaders,
-        },
-        body: JSON.stringify({
-          code: pythonCode,
-          inputs: inputValues,
-          projectId: project.id,
-          inputSpecs: inputsConfig.map((c) => ({
-            type: c.type,
-            label: c.label,
-            defaultValue: c.defaultValue,
-            min: c.min,
-            max: c.max,
-            step: c.step,
-            lines: c.lines,
-            placeholder: c.placeholder,
-            choices: c.choices,
-            fileTypes: c.fileTypes,
-          })),
-          outputSpecs: outputsConfig.map((o) => ({ type: o.type, label: o.label })),
-        }),
+      const data = await executePythonCode({
+        code: pythonCode,
+        inputs: inputValues,
+        projectId: project.id,
+        inputSpecs: inputsConfig,
+        outputSpecs: outputsConfig,
+        executionMode: 'interface',
       });
-      const rawText = await resp.text();
-      let data: ExecutionResult;
-      try {
-        data = JSON.parse(rawText) as ExecutionResult;
-      } catch {
-        data = {
-          ok: false,
-          engine: 'e2b',
-          errorType: resp.status === 504 ? 'EngineTimeout' : 'EngineUnavailable',
-          error: `Backend returned HTTP ${resp.status} with an unexpected non-JSON response. Please retry shortly.`,
-        };
-      }
       setExecResult(data);
       return data;
-    } catch (err) {
-      const fallback: ExecutionResult = {
-        ok: false,
-        errorType: 'NetworkError',
-        error: err instanceof Error ? err.message : 'Failed to reach Python sandbox API.',
-      };
-      setExecResult(fallback);
-      return fallback;
     } finally {
       setRunning(false);
     }
@@ -672,12 +688,153 @@ app.launch(share=True)
 
       {/* Active Studio Panel */}
       {tab === 'code' && (
-        <PythonCodeEditor
-          value={pythonCode}
-          onChange={setPythonCode}
-          errorLine={execResult?.line}
-          heightClass="h-[380px]"
-        />
+        <div className="space-y-3">
+          <PythonCodeEditor
+            value={pythonCode}
+            onChange={setPythonCode}
+            errorLine={editorResult?.line ?? execResult?.line}
+            heightClass="h-[380px]"
+            onRun={handleRunEditorCode}
+            running={runningEditor}
+            executionDisabled={health?.executionReady !== true}
+            disabledReason={getExecutionDisabledReason()}
+          />
+
+          {(runningEditor || editorResult) && (
+            <div
+              data-testid="editor-output-panel"
+              className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] overflow-hidden"
+            >
+              <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Python Editor Output
+                  </span>
+                  {runningEditor && (
+                    <span className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400">
+                      Running in E2B…
+                    </span>
+                  )}
+                  {!runningEditor && editorResult?.ok && (
+                    <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                      Succeeded
+                    </span>
+                  )}
+                  {!runningEditor && editorResult && !editorResult.ok && (
+                    <span className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                      {editorResult.errorType === 'TimeoutError' || editorResult.errorType === 'EngineTimeout'
+                        ? 'Timed Out'
+                        : editorResult.errorType === 'SyntaxError'
+                        ? 'Syntax Error'
+                        : 'Failed'}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2.5">
+                  {editorResult && (
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-mono text-slate-500 tabular-nums">
+                      <span>{editorResult.engine === 'e2b' ? 'E2B Sandbox' : editorResult.engine || 'Engine'}</span>
+                      {editorResult.durationMs !== undefined && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <Clock className="w-3 h-3" />
+                          {editorResult.durationMs.toFixed(0)} ms
+                        </>
+                      )}
+                    </span>
+                  )}
+                  {!runningEditor && editorResult && (
+                    <button
+                      type="button"
+                      onClick={() => setEditorResult(null)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] text-slate-600 dark:text-slate-300 transition-colors"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="p-4 space-y-3">
+                {runningEditor && (
+                  <div className="space-y-2 animate-pulse">
+                    <div className="h-3.5 w-32 rounded bg-slate-200 dark:bg-slate-800" />
+                    <div className="h-14 w-full rounded-lg bg-slate-200 dark:bg-slate-800" />
+                  </div>
+                )}
+
+                {!runningEditor && editorResult && !editorResult.ok && (
+                  <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3.5 space-y-2">
+                    <div className="flex items-center gap-2 text-rose-600 dark:text-rose-400 text-xs font-semibold">
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span>
+                        {editorResult.errorType || 'Execution Error'}
+                        {editorResult.line ? ` (line ${editorResult.line})` : ''}
+                      </span>
+                    </div>
+                    <p className="text-xs text-rose-700 dark:text-rose-300 break-words">
+                      {editorResult.error}
+                    </p>
+                    {editorResult.traceback && (
+                      <pre className="p-2.5 rounded bg-slate-950/90 text-rose-200 text-[11px] font-mono overflow-x-auto">
+                        {editorResult.traceback}
+                      </pre>
+                    )}
+                    {editorResult.stderr && (
+                      <pre className="p-2.5 rounded bg-[#0D1117] text-amber-200 text-[11px] font-mono overflow-x-auto">
+                        {editorResult.stderr}
+                      </pre>
+                    )}
+                  </div>
+                )}
+
+                {!runningEditor && editorResult?.ok && (
+                  <div className="space-y-3">
+                    <pre className="rounded-lg bg-[#0D1117] text-slate-200 p-3 text-xs font-mono overflow-x-auto whitespace-pre-wrap leading-relaxed">
+                      {editorResult.stdout ||
+                        (editorResult.outputs?.[0]?.value !== undefined
+                          ? typeof editorResult.outputs[0].value === 'string'
+                            ? editorResult.outputs[0].value
+                            : JSON.stringify(editorResult.outputs[0].value, null, 2)
+                          : 'Code executed successfully (no output printed).')}
+                    </pre>
+                    {(editorResult.outputs || [])
+                      .filter(
+                        (o) =>
+                          o.type === 'image' &&
+                          typeof o.value === 'string' &&
+                          (o.value.startsWith('data:image/') ||
+                            o.value.startsWith('https://') ||
+                            o.value.startsWith('http://'))
+                      )
+                      .map((img, i) => (
+                        <div
+                          key={i}
+                          className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-2"
+                        >
+                          <img
+                            src={String(img.value)}
+                            alt={img.label || `Plot ${i + 1}`}
+                            referrerPolicy="no-referrer"
+                            className="max-h-72 rounded-md mx-auto object-contain"
+                          />
+                        </div>
+                      ))}
+                    {editorResult.stderr && (
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-mono text-amber-600 dark:text-amber-400">stderr</div>
+                        <pre className="rounded-lg bg-[#0D1117] text-amber-200 p-3 text-xs font-mono overflow-x-auto">
+                          {editorResult.stderr}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
       )}
 
       {tab === 'components' && (

@@ -1,11 +1,15 @@
 import React, { useMemo, useRef } from 'react';
-import { Check, Copy } from 'lucide-react';
+import { Check, Copy, Loader2, Play } from 'lucide-react';
 
 interface PythonCodeEditorProps {
   value: string;
   onChange: (next: string) => void;
   errorLine?: number | null;
   heightClass?: string;
+  onRun?: () => void;
+  running?: boolean;
+  executionDisabled?: boolean;
+  disabledReason?: string;
 }
 
 const PYTHON_KEYWORDS = new Set([
@@ -63,6 +67,10 @@ export function PythonCodeEditor({
   onChange,
   errorLine,
   heightClass = 'h-[440px]',
+  onRun,
+  running = false,
+  executionDisabled = false,
+  disabledReason,
 }: PythonCodeEditorProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const preRef = useRef<HTMLPreElement>(null);
@@ -109,6 +117,11 @@ export function PythonCodeEditor({
       requestAnimationFrame(() => {
         ta.selectionStart = ta.selectionEnd = start + 1 + indent.length;
       });
+    } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      if (onRun && !running && !executionDisabled) {
+        e.preventDefault();
+        onRun();
+      }
     }
   };
 
@@ -164,14 +177,33 @@ export function PythonCodeEditor({
             </button>
           ))}
         </div>
-        <button
-          type="button"
-          onClick={copyCode}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors shrink-0"
-        >
-          {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-          {copied ? 'Copied' : 'Copy'}
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={copyCode}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors shrink-0"
+          >
+            {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+            {copied ? 'Copied' : 'Copy'}
+          </button>
+          {onRun && (
+            <button
+              type="button"
+              onClick={onRun}
+              disabled={running || executionDisabled}
+              title={executionDisabled ? disabledReason || 'E2B sandbox is not ready' : 'Execute this Python code in E2B (Ctrl/Cmd+Enter)'}
+              data-testid="editor-run-button"
+              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded bg-indigo-600 hover:bg-indigo-500 text-white transition-colors shrink-0 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+            >
+              {running ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Play className="w-3.5 h-3.5" />
+              )}
+              {running ? 'Running…' : 'Run Code'}
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Main Editor Body */}

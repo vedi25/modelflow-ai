@@ -506,6 +506,7 @@ const ExecuteSchema = z.object({
   inputSpecs: z.array(ComponentSpecSchema).max(32).optional(),
   outputSpecs: z.array(ComponentSpecSchema).max(16).optional(),
   packages: z.array(z.string().max(40)).max(8).optional(),
+  executionMode: z.enum(['interface', 'script']).optional(),
   projectId: z.string().max(128).optional(),
   modelId: z.string().max(128).optional(),
 });
@@ -760,6 +761,7 @@ async function executeViaEngine(payload: {
   inputSpecs?: unknown[];
   outputSpecs?: unknown[];
   packages?: string[];
+  executionMode?: 'interface' | 'script';
   userScope?: string;
   isPublicDemo: boolean;
 }): Promise<{ status: number; data: Record<string, unknown> }> {
@@ -791,6 +793,7 @@ async function executeViaEngine(payload: {
       inputSpecs: payload.inputSpecs,
       outputSpecs: payload.outputSpecs,
       packages: payload.isPublicDemo ? [] : payload.packages || [],
+      executionMode: payload.isPublicDemo ? 'interface' : payload.executionMode || 'interface',
       userScope: payload.isPublicDemo ? undefined : payload.userScope,
       isPublicDemo: payload.isPublicDemo,
     },
@@ -1034,6 +1037,7 @@ app.post('/api/python/execute', requireAuth, createRateLimiter(30), async (req: 
     inputSpecs: parsed.data.inputSpecs,
     outputSpecs: parsed.data.outputSpecs,
     packages: parsed.data.packages,
+    executionMode: parsed.data.executionMode,
     userScope: req.user?.uid,
     isPublicDemo: false,
   });

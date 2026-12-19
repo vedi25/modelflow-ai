@@ -58,6 +58,7 @@ _user_code = _payload.get("code", "")
 _raw_inputs = _payload.get("inputs", [])
 _input_specs = _payload.get("inputSpecs") or []
 _output_specs = _payload.get("outputSpecs") or []
+_execution_mode = str(_payload.get("executionMode") or "interface").lower()
 _is_public_demo = bool(_payload.get("isPublicDemo", False))
 
 def _to_json_safe(obj, _depth=0):
@@ -329,22 +330,23 @@ try:
         exec(_compiled, _ns)
 
     _iface = None
-    for _val in _ns.values():
-        if isinstance(_val, _mf.Interface):
-            _iface = _val
-            break
-
-    if _iface is None:
-        _fn = None
-        for _name in ("predict", "inference", "run", "classify", "forecast"):
-            _cand = _ns.get(_name)
-            if callable(_cand):
-                _fn = _cand
+    if _execution_mode != "script":
+        for _val in _ns.values():
+            if isinstance(_val, _mf.Interface):
+                _iface = _val
                 break
-        if _fn is not None:
-            _in_comps = [_build_in(s, i) for i, s in enumerate(_input_specs)] if _input_specs else [_mf.Textbox(label=f"Input {i+1}") for i in range(len(_raw_inputs))]
-            _out_comps = [_build_out(s, i) for i, s in enumerate(_output_specs)] if _output_specs else [_mf.Text(label="Output")]
-            _iface = _mf.Interface(fn=_fn, inputs=_in_comps, outputs=_out_comps)
+
+        if _iface is None:
+            _fn = None
+            for _name in ("predict", "inference", "run", "classify", "forecast"):
+                _cand = _ns.get(_name)
+                if callable(_cand):
+                    _fn = _cand
+                    break
+            if _fn is not None:
+                _in_comps = [_build_in(s, i) for i, s in enumerate(_input_specs)] if _input_specs else [_mf.Textbox(label=f"Input {i+1}") for i in range(len(_raw_inputs))]
+                _out_comps = [_build_out(s, i) for i, s in enumerate(_output_specs)] if _output_specs else [_mf.Text(label="Output")]
+                _iface = _mf.Interface(fn=_fn, inputs=_in_comps, outputs=_out_comps)
 
     if _iface is not None:
         with contextlib.redirect_stdout(_stdout_buf), contextlib.redirect_stderr(_stderr_buf):
@@ -505,6 +507,7 @@ def execute_in_e2b(
     is_public_demo: bool = False,
     packages: Optional[Sequence[str]] = None,
     user_scope: Optional[str] = None,
+    execution_mode: str = "interface",
 ) -> Dict[str, Any]:
     """Execute Python code inside a brand-new ephemeral E2B microVM sandbox."""
     api_key = os.environ.get("E2B_API_KEY", "").strip()
@@ -538,6 +541,7 @@ def execute_in_e2b(
 
     safe_timeout = max(5, min(60, int(timeout_sec)))
     sandbox_ttl = max(30, min(120, safe_timeout + 30))
+    safe_mode = "script" if (not is_public_demo and str(execution_mode).lower() == "script") else "interface"
     payload_b64 = base64.b64encode(
         json.dumps(
             {
@@ -545,6 +549,7 @@ def execute_in_e2b(
                 "inputs": inputs,
                 "inputSpecs": input_specs,
                 "outputSpecs": output_specs,
+                "executionMode": safe_mode,
                 "isPublicDemo": is_public_demo,
             }
         ).encode("utf-8")
