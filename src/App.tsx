@@ -90,12 +90,19 @@ function WorkspaceApp() {
     return () => window.removeEventListener('popstate', onPop);
   }, []);
 
-  useEffect(() => {
-    fetch('/api/health')
-      .then((r) => r.json())
-      .then((d) => setHealth(d as ServerHealthInfo))
-      .catch(() => {});
+  const refreshHealth = useCallback(async () => {
+    try {
+      const r = await fetch('/api/health');
+      const d = (await r.json()) as ServerHealthInfo;
+      setHealth(d);
+    } catch {
+      // keep existing state on transient error
+    }
   }, []);
+
+  useEffect(() => {
+    refreshHealth();
+  }, [refreshHealth]);
 
   const refreshData = useCallback(async (uid: string) => {
     setLoadingData(true);
@@ -371,6 +378,7 @@ function WorkspaceApp() {
             <StudioView
               project={activeProject}
               health={health}
+              onRefreshHealth={refreshHealth}
               onProjectUpdated={handleProjectUpdated}
               onOpenPublicDemo={navigateToDemo}
             />

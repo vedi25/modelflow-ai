@@ -7,6 +7,7 @@ import {
   Mic,
   Play,
   RotateCcw,
+  Trash2,
 } from 'lucide-react';
 import {
   Bar,
@@ -260,7 +261,7 @@ export function LiveDemoRunner({
   result,
   onResetResult,
   executionDisabled = false,
-  disabledMessage = 'Python execution is temporarily unavailable while secure execution infrastructure is being configured.',
+  disabledMessage = 'E2B Python execution is not ready yet. Configure E2B_API_KEY and enable PYTHON_EXECUTION_ENABLED on the FastAPI backend.',
 }: LiveDemoRunnerProps) {
   const [values, setValues] = useState<unknown[]>(() => inputsConfig.map(getInitialValue));
   const [localPreviews, setLocalPreviews] = useState<Record<number, string>>({});
@@ -504,9 +505,9 @@ export function LiveDemoRunner({
             >
               <Play className="w-4 h-4" />
               {executionDisabled
-                ? 'Execution Temporarily Unavailable'
+                ? 'E2B Sandbox Not Ready'
                 : running
-                ? 'Running Python...'
+                ? 'Running in E2B...'
                 : 'Run Prediction'}
             </button>
             <button
@@ -522,33 +523,75 @@ export function LiveDemoRunner({
 
         {/* Outputs Pane */}
         <div className="p-5 space-y-4">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">Outputs</span>
-            {(result?.durationMs !== undefined || result?.engine) && (
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-mono text-slate-500 tabular-nums">
-                {result?.engine && (
-                  <span>{result.engine === 'fastapi-engine' ? 'FastAPI Engine' : 'Python Sandbox'}</span>
-                )}
-                {result?.engine && result?.durationMs !== undefined && <span aria-hidden="true">·</span>}
-                {result?.durationMs !== undefined && (
-                  <>
-                    <Clock className="w-3 h-3" />
-                    {result.durationMs.toFixed(0)} ms
-                  </>
-                )}
-              </span>
-            )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">Outputs</span>
+              {running && (
+                <span className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400">
+                  Running…
+                </span>
+              )}
+              {!running && result?.ok && (
+                <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                  Succeeded
+                </span>
+              )}
+              {!running && result && !result.ok && (
+                <span className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                  {result.errorType === 'TimeoutError' || result.errorType === 'EngineTimeout'
+                    ? 'Timed Out'
+                    : result.errorType === 'SyntaxError'
+                    ? 'Syntax Error'
+                    : result.errorType === 'NetworkError' || result.errorType === 'EngineConnectionError'
+                    ? 'Network Error'
+                    : 'Failed'}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2.5">
+              {(result?.durationMs !== undefined || result?.engine) && (
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-mono text-slate-500 tabular-nums">
+                  {result?.engine && (
+                    <span>
+                      {result.engine === 'e2b'
+                        ? 'E2B Sandbox'
+                        : result.engine === 'fastapi-engine'
+                        ? 'FastAPI Engine'
+                        : 'Python Sandbox'}
+                    </span>
+                  )}
+                  {result?.engine && result?.durationMs !== undefined && <span aria-hidden="true">·</span>}
+                  {result?.durationMs !== undefined && (
+                    <>
+                      <Clock className="w-3 h-3" />
+                      {result.durationMs.toFixed(0)} ms
+                    </>
+                  )}
+                </span>
+              )}
+              {result && !running && onResetResult && (
+                <button
+                  type="button"
+                  onClick={onResetResult}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] text-slate-600 dark:text-slate-300 transition-colors"
+                  title="Clear execution output"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  Clear
+                </button>
+              )}
+            </div>
           </div>
 
           {!result && !running && (
             <div className="rounded-lg border border-dashed border-slate-200 dark:border-slate-800 p-8 text-center space-y-1.5">
               <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
-                {executionDisabled ? 'Execution paused' : 'Ready to run'}
+                {executionDisabled ? 'E2B execution unavailable' : 'Ready to run'}
               </p>
               <p className="text-xs text-slate-500">
                 {executionDisabled
                   ? disabledMessage
-                  : 'Adjust the inputs and click Run Prediction to execute Python in the isolated sandbox.'}
+                  : 'Adjust the inputs and click Run Prediction to execute Python in an isolated E2B sandbox.'}
               </p>
             </div>
           )}
@@ -564,15 +607,44 @@ export function LiveDemoRunner({
             <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-4 space-y-2">
               <div className="flex items-center gap-2 text-rose-600 dark:text-rose-400 text-sm font-semibold">
                 <AlertCircle className="w-4 h-4 shrink-0" />
-                <span>{result.errorType || 'Execution Error'}</span>
+                <span>
+                  {result.errorType || 'Execution Error'}
+                  {result.line ? ` (line ${result.line})` : ''}
+                </span>
               </div>
               <p className="text-xs text-rose-700 dark:text-rose-300 leading-relaxed break-words">
                 {result.error}
               </p>
+              {(result.errorType === 'TimeoutError' || result.errorType === 'EngineTimeout') && (
+                <p className="text-[11px] text-rose-600/90 dark:text-rose-300/90">
+                  Tip: Simplify heavy loops or reduce input size so execution finishes inside the sandbox timeout limit.
+                </p>
+              )}
+              {(result.errorType === 'NetworkError' || result.errorType === 'EngineConnectionError') && (
+                <p className="text-[11px] text-rose-600/90 dark:text-rose-300/90">
+                  Tip: Check your network connection or wait a few seconds if the Render backend is waking from sleep.
+                </p>
+              )}
               {result.traceback && (
                 <pre className="mt-2 p-2.5 rounded bg-slate-950/90 text-rose-200 text-[11px] font-mono overflow-x-auto leading-relaxed">
                   {result.traceback}
                 </pre>
+              )}
+              {result.stdout && (
+                <div className="space-y-1 pt-2 border-t border-rose-500/20">
+                  <div className="text-[11px] font-mono text-rose-600 dark:text-rose-300">stdout</div>
+                  <pre className="rounded-lg bg-[#0D1117] text-slate-300 p-2.5 text-[11px] font-mono overflow-x-auto">
+                    {result.stdout}
+                  </pre>
+                </div>
+              )}
+              {result.stderr && (
+                <div className="space-y-1 pt-2 border-t border-rose-500/20">
+                  <div className="text-[11px] font-mono text-rose-600 dark:text-rose-300">stderr</div>
+                  <pre className="rounded-lg bg-[#0D1117] text-amber-200 p-2.5 text-[11px] font-mono overflow-x-auto">
+                    {result.stderr}
+                  </pre>
+                </div>
               )}
             </div>
           )}
@@ -592,6 +664,14 @@ export function LiveDemoRunner({
                   <div className="text-[11px] font-mono text-slate-500">stdout</div>
                   <pre className="rounded-lg bg-[#0D1117] text-slate-300 p-3 text-xs font-mono overflow-x-auto">
                     {result.stdout}
+                  </pre>
+                </div>
+              )}
+              {result.stderr && (
+                <div className="space-y-1 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] font-mono text-amber-600 dark:text-amber-400">stderr</div>
+                  <pre className="rounded-lg bg-[#0D1117] text-amber-200 p-3 text-xs font-mono overflow-x-auto">
+                    {result.stderr}
                   </pre>
                 </div>
               )}

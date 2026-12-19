@@ -178,8 +178,18 @@ export type NavSection =
 export interface ServerHealthInfo {
   ok: boolean;
   executionEnabled?: boolean;
+  executionReady?: boolean;
   executionEngine?: string;
   remoteReachable?: boolean;
+  e2bConfigured?: boolean;
+  e2bSdkInstalled?: boolean;
+  e2bProbeStatus?: 'unchecked' | 'passed' | 'failed';
+  e2bProbeVerified?: boolean;
+  e2bProbeCheckedAt?: number | null;
+  e2bProbeDurationMs?: number | null;
+  e2bProbeError?: string | null;
+  e2bReady?: boolean;
+  allowedPackages?: string[];
   authConfigured?: boolean;
   pickleEnabled?: boolean;
   error?: string;

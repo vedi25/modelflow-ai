@@ -15,17 +15,51 @@ export function PublicDemoPage({ slug, onBack }: PublicDemoPageProps) {
   const [errorMsg, setErrorMsg] = useState('');
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<ExecutionResult | null>(null);
-  const [executionEnabled, setExecutionEnabled] = useState<boolean>(false);
+  const [executionReady, setExecutionReady] = useState<boolean>(false);
+  const [executionStatusMsg, setExecutionStatusMsg] = useState<string>(
+    'Checking E2B sandbox backend status...'
+  );
 
   useEffect(() => {
     let active = true;
     fetch('/api/health')
       .then((r) => r.json())
-      .then((data: { executionEnabled?: boolean }) => {
-        if (active) setExecutionEnabled(Boolean(data.executionEnabled));
+      .then((data: {
+        executionReady?: boolean;
+        remoteReachable?: boolean;
+        e2bConfigured?: boolean;
+        e2bSdkInstalled?: boolean;
+        e2bProbeStatus?: 'unchecked' | 'passed' | 'failed';
+        e2bProbeError?: string | null;
+        executionEnabled?: boolean;
+      }) => {
+        if (!active) return;
+        const ready = Boolean(data.executionReady);
+        setExecutionReady(ready);
+        if (ready) {
+          setExecutionStatusMsg('');
+        } else if (data.remoteReachable === false) {
+          setExecutionStatusMsg(
+            'The execution backend is currently unreachable or waking up. E2B execution will unlock once it responds healthy.'
+          );
+        } else if (!data.e2bSdkInstalled || !data.e2bConfigured) {
+          setExecutionStatusMsg(
+            'E2B sandbox is not yet configured on the deployed Render backend. Redeploy backend/ with E2B_API_KEY configured.'
+          );
+        } else if (data.e2bProbeStatus === 'failed') {
+          setExecutionStatusMsg(
+            `E2B health probe failed: ${data.e2bProbeError || 'Unable to create a sandbox right now.'}`
+          );
+        } else {
+          setExecutionStatusMsg(
+            'E2B Python execution is currently disabled on the backend. Set PYTHON_EXECUTION_ENABLED=true once E2B verification passes.'
+          );
+        }
       })
       .catch(() => {
-        if (active) setExecutionEnabled(false);
+        if (!active) return;
+        setExecutionReady(false);
+        setExecutionStatusMsg('Unable to reach execution backend health endpoint.');
       });
     return () => {
       active = false;
@@ -75,7 +109,18 @@ export function PublicDemoPage({ slug, onBack }: PublicDemoPageProps) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ inputs }),
       });
-      const data = (await resp.json()) as ExecutionResult;
+      const rawText = await resp.text();
+      let data: ExecutionResult;
+      try {
+        data = JSON.parse(rawText) as ExecutionResult;
+      } catch {
+        data = {
+          ok: false,
+          engine: 'e2b',
+          errorType: resp.status === 504 ? 'EngineTimeout' : 'EngineUnavailable',
+          error: `Backend returned HTTP ${resp.status} with an unexpected non-JSON response. Please retry shortly.`,
+        };
+      }
       setResult(data);
       if (data.ok && demo && demo.enabled && demo.visibility === 'public') {
         logDemoVisit(demo.slug, demo.ownerId, 'prediction');
@@ -161,12 +206,12 @@ export function PublicDemoPage({ slug, onBack }: PublicDemoPageProps) {
               )}
             </div>
 
-            {!executionEnabled && (
+            {!executionReady && (
               <div
                 role="status"
                 className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-300"
               >
-                Python execution is temporarily unavailable while secure execution infrastructure is being configured.
+                {executionStatusMsg}
               </div>
             )}
 
@@ -178,7 +223,8 @@ export function PublicDemoPage({ slug, onBack }: PublicDemoPageProps) {
               onRun={handleRun}
               running={running}
               result={result}
-              executionDisabled={!executionEnabled}
+              executionDisabled={!executionReady}
+              disabledMessage={executionStatusMsg}
               onResetResult={() => setResult(null)}
             />
 

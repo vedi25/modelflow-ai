@@ -22,15 +22,15 @@ const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
 const MAX_CODE_CHARS = 60_000;
 const EXECUTION_TIMEOUT_MS = 5000;
 const FASTAPI_REQUEST_TIMEOUT_MS = Math.max(
-  EXECUTION_TIMEOUT_MS + 3000,
-  Math.min(60_000, Number(process.env.FASTAPI_REQUEST_TIMEOUT_MS || 25_000))
+  EXECUTION_TIMEOUT_MS + 5000,
+  Math.min(90_000, Number(process.env.FASTAPI_REQUEST_TIMEOUT_MS || 35_000))
 );
 const MAX_CONCURRENT_EXECS = Math.max(1, Math.min(16, Number(process.env.MAX_CONCURRENT_EXECUTIONS || 2)));
 const MIN_ENGINE_SECRET_LENGTH = 32;
-// Hard server-side kill switch: disabled by default in both dev and production
+// Hard server-side kill switch: disabled by default until E2B_API_KEY is configured and verified
 const PYTHON_EXECUTION_ENABLED = process.env.PYTHON_EXECUTION_ENABLED === 'true';
 const EXECUTION_DISABLED_MESSAGE =
-  'Python execution is temporarily unavailable while secure execution infrastructure is being configured.';
+  'E2B Python execution is not enabled yet. Configure E2B_API_KEY and set PYTHON_EXECUTION_ENABLED=true on the backend.';
 const ALLOW_INSECURE_LOCAL_DEV = process.env.ALLOW_INSECURE_LOCAL_DEV === 'true';
 // Pickle/joblib deserialization executes arbitrary Python bytecode and remains disabled
 const ALLOW_PICKLE_MODELS = false;
@@ -505,6 +505,7 @@ const ExecuteSchema = z.object({
   inputs: z.array(z.unknown()).max(32).default([]),
   inputSpecs: z.array(ComponentSpecSchema).max(32).optional(),
   outputSpecs: z.array(ComponentSpecSchema).max(16).optional(),
+  packages: z.array(z.string().max(40)).max(8).optional(),
   projectId: z.string().max(128).optional(),
   modelId: z.string().max(128).optional(),
 });
@@ -649,7 +650,7 @@ async function parseEngineResponse(resp: globalThis.Response): Promise<Record<st
 }
 
 async function fetchExternalFastApi(
-  endpoint: '/api/execute' | '/api/inspect',
+  endpoint: '/api/execute' | '/api/inspect' | '/api/health/e2b-probe',
   body: unknown,
   timeoutMs: number
 ): Promise<{ status: number; data: Record<string, unknown> }> {
@@ -710,12 +711,26 @@ async function fetchRemoteHealth(): Promise<Record<string, unknown> | null> {
     const json = (await resp.json()) as Record<string, unknown>;
     const normalized = {
       remoteReachable: true,
+      engine: typeof json.engine === 'string' ? json.engine : 'fastapi-engine',
+      executionEnabled: json.executionEnabled === true,
+      e2bSdkInstalled: json.e2bSdkInstalled === true,
+      e2bConfigured: json.e2bConfigured === true,
+      e2bProbeStatus:
+        json.e2bProbeStatus === 'passed' || json.e2bProbeStatus === 'failed'
+          ? json.e2bProbeStatus
+          : 'unchecked',
+      e2bProbeVerified: json.e2bProbeVerified === true,
+      e2bProbeCheckedAt: typeof json.e2bProbeCheckedAt === 'number' ? json.e2bProbeCheckedAt : null,
+      e2bProbeDurationMs: typeof json.e2bProbeDurationMs === 'number' ? json.e2bProbeDurationMs : null,
+      e2bProbeError: typeof json.e2bProbeError === 'string' ? json.e2bProbeError.slice(0, 300) : null,
+      e2bReady: json.e2bReady === true,
+      allowedPackages: Array.isArray(json.allowedPackages) ? json.allowedPackages : [],
       pythonVersion: typeof json.pythonVersion === 'string' ? json.pythonVersion : null,
       packages: json.packages && typeof json.packages === 'object' ? json.packages : {},
       executionTimeoutSec: typeof json.executionTimeoutSec === 'number' ? json.executionTimeoutSec : EXECUTION_TIMEOUT_MS / 1000,
       memoryLimitMb: typeof json.memoryLimitMb === 'number' ? json.memoryLimitMb : 512,
       authConfigured: typeof json.authConfigured === 'boolean' ? json.authConfigured : undefined,
-      pickleEnabled: typeof json.pickleEnabled === 'boolean' ? json.pickleEnabled : false,
+      pickleEnabled: false,
     };
     remoteHealthCache = { fetchedAt: Date.now(), data: normalized };
     return normalized;
@@ -731,6 +746,7 @@ function buildExecutionDisabledResponse(): { status: number; data: Record<string
     status: 503,
     data: {
       ok: false,
+      engine: 'e2b',
       executionEnabled: false,
       errorType: 'ExecutionDisabled',
       error: EXECUTION_DISABLED_MESSAGE,
@@ -743,6 +759,8 @@ async function executeViaEngine(payload: {
   inputs: unknown[];
   inputSpecs?: unknown[];
   outputSpecs?: unknown[];
+  packages?: string[];
+  userScope?: string;
   isPublicDemo: boolean;
 }): Promise<{ status: number; data: Record<string, unknown> }> {
   // Always enforce the server-side feature flag before any execution call
@@ -756,15 +774,15 @@ async function executeViaEngine(payload: {
       data: {
         ok: false,
         executionEnabled: PYTHON_EXECUTION_ENABLED,
-        engine: 'misconfigured',
+        engine: 'e2b',
         errorType: 'EngineConfigError',
-        error: ENGINE_CONFIG.error || 'An isolated external execution engine is not configured.',
+        error: ENGINE_CONFIG.error || 'The Render FastAPI E2B gateway is not configured.',
       },
     };
   }
 
-  // Express-local /tmp/modelflow_models files are NOT accessible to an external FastAPI host.
-  // Never send local container filesystem paths to the remote engine and never fall back to local subprocess execution.
+  // All Python execution is delegated to E2B sandboxes via the Render FastAPI gateway.
+  // No local subprocess fallback and no local /tmp model paths are ever sent.
   return fetchExternalFastApi(
     '/api/execute',
     {
@@ -772,7 +790,8 @@ async function executeViaEngine(payload: {
       inputs: payload.inputs,
       inputSpecs: payload.inputSpecs,
       outputSpecs: payload.outputSpecs,
-      modelRef: null,
+      packages: payload.isPublicDemo ? [] : payload.packages || [],
+      userScope: payload.isPublicDemo ? undefined : payload.userScope,
       isPublicDemo: payload.isPublicDemo,
     },
     FASTAPI_REQUEST_TIMEOUT_MS
@@ -849,11 +868,37 @@ app.get('/api/health', async (_req, res) => {
   if (ENGINE_CONFIG.validExternal) {
     const remote = await fetchRemoteHealth();
     const reachable = Boolean(remote && remote.remoteReachable === true);
+    const e2bConfigured = reachable && remote?.e2bConfigured === true;
+    const e2bSdkInstalled = reachable && remote?.e2bSdkInstalled === true;
+    const remoteEnabled = reachable && remote?.executionEnabled === true;
+    const e2bProbeStatus =
+      reachable && (remote?.e2bProbeStatus === 'passed' || remote?.e2bProbeStatus === 'failed')
+        ? remote.e2bProbeStatus
+        : 'unchecked';
+    const e2bProbeVerified = reachable && remote?.e2bProbeVerified === true;
+    const executionReady = Boolean(
+      PYTHON_EXECUTION_ENABLED &&
+        reachable &&
+        remoteEnabled &&
+        e2bConfigured &&
+        e2bSdkInstalled &&
+        e2bProbeStatus !== 'failed'
+    );
     res.json({
       ok: reachable,
-      executionEnabled: PYTHON_EXECUTION_ENABLED,
-      executionEngine: 'fastapi-engine',
+      executionEnabled: PYTHON_EXECUTION_ENABLED && remoteEnabled,
+      executionReady,
+      executionEngine: 'e2b',
       remoteReachable: reachable,
+      e2bConfigured,
+      e2bSdkInstalled,
+      e2bProbeStatus,
+      e2bProbeVerified,
+      e2bProbeCheckedAt: reachable ? (remote?.e2bProbeCheckedAt as number | null) ?? null : null,
+      e2bProbeDurationMs: reachable ? (remote?.e2bProbeDurationMs as number | null) ?? null : null,
+      e2bProbeError: reachable ? (remote?.e2bProbeError as string | null) ?? null : null,
+      e2bReady: executionReady,
+      allowedPackages: reachable ? (remote?.allowedPackages as string[]) || [] : [],
       pythonVersion: reachable ? (remote?.pythonVersion as string | null) : null,
       cloudflaredInstalled: cachedCloudflared,
       packages: reachable ? (remote?.packages as Record<string, boolean>) : {},
@@ -871,8 +916,13 @@ app.get('/api/health', async (_req, res) => {
   if (ENGINE_CONFIG.mode === 'misconfigured') {
     res.status(PYTHON_EXECUTION_ENABLED ? 503 : 200).json({
       ok: !PYTHON_EXECUTION_ENABLED,
-      executionEnabled: PYTHON_EXECUTION_ENABLED,
-      executionEngine: PYTHON_EXECUTION_ENABLED ? 'misconfigured' : 'disabled',
+      executionEnabled: false,
+      executionReady: false,
+      executionEngine: 'e2b',
+      remoteReachable: false,
+      e2bConfigured: false,
+      e2bSdkInstalled: false,
+      e2bReady: false,
       error: PYTHON_EXECUTION_ENABLED ? ENGINE_CONFIG.error : EXECUTION_DISABLED_MESSAGE,
       pythonVersion: null,
       cloudflaredInstalled: cachedCloudflared,
@@ -887,8 +937,13 @@ app.get('/api/health', async (_req, res) => {
 
   res.json({
     ok: true,
-    executionEnabled: PYTHON_EXECUTION_ENABLED,
-    executionEngine: 'disabled',
+    executionEnabled: false,
+    executionReady: false,
+    executionEngine: 'e2b',
+    remoteReachable: false,
+    e2bConfigured: false,
+    e2bSdkInstalled: false,
+    e2bReady: false,
     pythonVersion: cachedPythonVersion,
     cloudflaredInstalled: cachedCloudflared,
     packages: cachedPackages,
@@ -897,6 +952,26 @@ app.get('/api/health', async (_req, res) => {
     memoryLimitMb: 256,
     pickleEnabled: false,
   });
+});
+
+app.post('/api/health/verify-e2b', requireAuth, createRateLimiter(6), async (_req, res) => {
+  if (!ENGINE_CONFIG.validExternal) {
+    res.status(503).json({
+      ok: false,
+      verified: false,
+      engine: 'e2b',
+      errorType: 'EngineConfigError',
+      error: ENGINE_CONFIG.error || 'The Render FastAPI E2B gateway is not configured.',
+    });
+    return;
+  }
+  const { status, data } = await fetchExternalFastApi(
+    '/api/health/e2b-probe',
+    {},
+    Math.min(FASTAPI_REQUEST_TIMEOUT_MS, 25_000)
+  );
+  remoteHealthCache = null;
+  res.status(status).json(data);
 });
 
 app.get('/api/tunnel/status', (_req, res) => {
@@ -958,6 +1033,8 @@ app.post('/api/python/execute', requireAuth, createRateLimiter(30), async (req: 
     inputs: parsed.data.inputs,
     inputSpecs: parsed.data.inputSpecs,
     outputSpecs: parsed.data.outputSpecs,
+    packages: parsed.data.packages,
+    userScope: req.user?.uid,
     isPublicDemo: false,
   });
   res.status(status).json(data);

@@ -3,19 +3,17 @@ FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    EXECUTION_TIMEOUT_SEC=5 \
+    PYTHON_EXECUTION_ENABLED=false \
+    EXECUTION_TIMEOUT_SEC=15 \
     MEMORY_LIMIT_MB=512 \
     MAX_CONCURRENT_EXECUTIONS=2 \
-    MODELS_DIR=/var/lib/modelflow/models \
     PORT=8000
 
 # Create dedicated unprivileged user/group (UID/GID 10001)
 RUN groupadd --system --gid 10001 modelflow && \
     useradd --system --uid 10001 --gid modelflow --no-create-home --shell /usr/sbin/nologin modelflow && \
-    mkdir -p /app/backend /app/modelflow_sdk /var/lib/modelflow/models && \
-    chown -R root:root /app && \
-    chown -R modelflow:modelflow /var/lib/modelflow/models && \
-    chmod 0750 /var/lib/modelflow/models
+    mkdir -p /app/backend /app/modelflow_sdk && \
+    chown -R root:root /app
 
 WORKDIR /app
 

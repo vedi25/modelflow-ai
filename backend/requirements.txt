@@ -1,16 +1,5 @@
-# Pinned runtime dependencies for ModelFlow AI FastAPI execution backend
+# Pinned runtime dependencies for ModelFlow AI FastAPI execution gateway
 fastapi==0.168.3
 uvicorn[standard]==0.58.0
 pydantic==2.14.4
-
-# Optional ML stacks (uncomment and pin versions when enabling ML model execution)
-# Remember: 512 MB hosts (e.g., Render Free) should avoid heavy frameworks like torch/tensorflow.
-# numpy==2.2.2
-# scipy==1.15.1
-# pandas==2.2.3
-# scikit-learn==1.6.1
-# joblib==1.4.2
-# onnxruntime==1.20.1
-# xgboost==2.1.3
-# torch==2.6.0
-# tensorflow==2.18.0
+e2b-code-interpreter==2.11.15

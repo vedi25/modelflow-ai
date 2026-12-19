@@ -71,6 +71,7 @@ type StudioTab = 'code' | 'components' | 'model' | 'share' | 'history';
 interface StudioViewProps {
   project: ProjectRecord;
   health: ServerHealthInfo | null;
+  onRefreshHealth?: () => Promise<void> | void;
   onProjectUpdated: (updated: ProjectRecord) => void;
   onOpenPublicDemo: (slug: string) => void;
 }
@@ -78,6 +79,7 @@ interface StudioViewProps {
 export function StudioView({
   project,
   health,
+  onRefreshHealth,
   onProjectUpdated,
   onOpenPublicDemo,
 }: StudioViewProps) {
@@ -96,6 +98,8 @@ export function StudioView({
   const [inspectReport, setInspectReport] = useState<string>('');
   const [running, setRunning] = useState(false);
   const [execResult, setExecResult] = useState<ExecutionResult | null>(null);
+  const [verifyingE2B, setVerifyingE2B] = useState(false);
+  const [verifyNotice, setVerifyNotice] = useState('');
 
   // Model uploads
   const [models, setModels] = useState<UploadedModelInfo[]>([]);
@@ -259,7 +263,18 @@ export function StudioView({
           outputSpecs: outputsConfig.map((o) => ({ type: o.type, label: o.label })),
         }),
       });
-      const data = (await resp.json()) as ExecutionResult;
+      const rawText = await resp.text();
+      let data: ExecutionResult;
+      try {
+        data = JSON.parse(rawText) as ExecutionResult;
+      } catch {
+        data = {
+          ok: false,
+          engine: 'e2b',
+          errorType: resp.status === 504 ? 'EngineTimeout' : 'EngineUnavailable',
+          error: `Backend returned HTTP ${resp.status} with an unexpected non-JSON response. Please retry shortly.`,
+        };
+      }
       setExecResult(data);
       return data;
     } catch (err) {
@@ -272,6 +287,38 @@ export function StudioView({
       return fallback;
     } finally {
       setRunning(false);
+    }
+  };
+
+  const handleVerifyE2B = async () => {
+    setVerifyingE2B(true);
+    setVerifyNotice('');
+    try {
+      const authHeaders = await getAuthBearerHeader();
+      const resp = await fetch('/api/health/verify-e2b', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+      });
+      const rawText = await resp.text();
+      let data: { ok?: boolean; verified?: boolean; durationMs?: number; error?: string } = {};
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        data = { ok: false, error: `Unexpected HTTP ${resp.status} response from backend.` };
+      }
+      if (resp.ok && data.ok && data.verified) {
+        setVerifyNotice(`E2B sandbox smoke-test passed (${Math.round(data.durationMs || 0)} ms).`);
+      } else {
+        setVerifyNotice(data.error || 'E2B sandbox verification failed.');
+      }
+      await onRefreshHealth?.();
+    } catch {
+      setVerifyNotice('Unable to reach backend to verify E2B sandbox.');
+    } finally {
+      setVerifyingE2B(false);
     }
   };
 
@@ -581,13 +628,45 @@ app.launch(share=True)
         })}
       </div>
 
-      {/* Execution kill-switch notice */}
-      {health?.executionEnabled !== true && (
+      {/* E2B execution readiness status notice */}
+      {health?.executionReady !== true && (
         <div
           role="status"
-          className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-300"
+          className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-300 flex flex-wrap items-center justify-between gap-3"
         >
-          Python execution is temporarily unavailable while secure execution infrastructure is being configured.
+          <div className="space-y-1 min-w-0">
+            <p>
+              {!health
+                ? 'Checking E2B sandbox backend status...'
+                : health.remoteReachable === false
+                ? 'The execution backend is currently unreachable or waking up. E2B execution will unlock once it responds healthy.'
+                : !health.e2bSdkInstalled || !health.e2bConfigured
+                ? 'E2B sandbox is not yet configured on the deployed Render backend. Push the updated backend/ code to GitHub, redeploy Render, and ensure E2B_API_KEY is set.'
+                : health.e2bProbeStatus === 'failed'
+                ? `E2B health probe failed: ${health.e2bProbeError || 'Unable to create a sandbox right now.'}`
+                : 'E2B Python execution is currently disabled on the backend. Set PYTHON_EXECUTION_ENABLED=true once E2B verification passes.'}
+            </p>
+            {verifyNotice && <p className="font-medium">{verifyNotice}</p>}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {onRefreshHealth && (
+              <button
+                type="button"
+                onClick={() => onRefreshHealth()}
+                className="px-2.5 py-1 rounded border border-amber-500/40 hover:bg-amber-500/15 text-[11px] font-medium transition-colors"
+              >
+                Refresh Status
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleVerifyE2B}
+              disabled={verifyingE2B}
+              className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-medium transition-colors disabled:opacity-60"
+            >
+              {verifyingE2B ? 'Verifying…' : 'Verify E2B'}
+            </button>
+          </div>
         </div>
       )}
 
@@ -1057,10 +1136,10 @@ app.launch(share=True)
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <h3 className="font-display text-sm font-semibold text-slate-700 dark:text-slate-300">
-            Live Local Preview (Isolated Python {health?.pythonVersion?.replace('Python ', '') || '3.11'} Sandbox)
+            Live Preview (E2B Isolated Python Sandbox)
           </h3>
           <span className="text-xs text-slate-500">
-            Local preview · Publish in Share & Deploy for a public URL
+            {health?.executionReady ? 'E2B sandbox ready' : 'E2B sandbox offline'} · Publish in Share & Deploy for a public URL
           </span>
         </div>
         <LiveDemoRunner
@@ -1071,7 +1150,18 @@ app.launch(share=True)
           onRun={handleRunPrediction}
           running={running}
           result={execResult}
-          executionDisabled={health?.executionEnabled !== true}
+          executionDisabled={health?.executionReady !== true}
+          disabledMessage={
+            !health
+              ? 'Checking E2B sandbox backend status...'
+              : health.remoteReachable === false
+              ? 'The execution backend is currently unreachable or waking up. E2B execution will unlock once it responds healthy.'
+              : !health.e2bSdkInstalled || !health.e2bConfigured
+              ? 'E2B sandbox is not yet configured on the deployed Render backend. Redeploy backend/ with E2B_API_KEY configured.'
+              : health.e2bProbeStatus === 'failed'
+              ? `E2B health probe failed: ${health.e2bProbeError || 'Unable to create a sandbox right now.'}`
+              : 'E2B Python execution is currently disabled on the backend. Set PYTHON_EXECUTION_ENABLED=true once E2B verification passes.'
+          }
           onResetResult={() => setExecResult(null)}
         />
       </div>
