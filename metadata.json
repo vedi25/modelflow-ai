@@ -1,0 +1,6 @@
+{
+  "name": "ModelFlow AI",
+  "description": "Build. Deploy. Share. All Without Frontend Code. Convert Python functions and machine learning models into interactive web demos using the modelflow Python SDK.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

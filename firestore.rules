@@ -1,0 +1,297 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny all by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Global hardened helper primitives
+    // -----------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSlug(slug) {
+      return slug is string && slug.size() >= 3 && slug.size() <= 64 && slug.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOptString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptNumber(data, key, minVal, maxVal) {
+      return !(key in data) || (data[key] is number && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function isBoundedList(val, maxItems) {
+      return val is list && val.size() <= maxItems;
+    }
+
+    // -----------------------------------------------------------------------
+    // Validation Blueprints
+    // -----------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'theme', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'bio', 'theme', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && isOptString(data, 'photoURL', 500)
+        && isOptString(data, 'bio', 400)
+        && data.theme in ['dark', 'light']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProject(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'description', 'category', 'framework',
+          'pythonCode', 'inputsConfig', 'outputsConfig', 'status',
+          'isPublished', 'totalVisits', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'description', 'category', 'framework', 'templateId',
+          'pythonCode', 'inputsConfig', 'outputsConfig', 'status',
+          'isPublished', 'publicSlug', 'totalVisits',
+          'modelFileName', 'modelFileSize', 'modelFileExt',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.description is string && data.description.size() <= 500
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 60
+        && data.framework is string && data.framework.size() >= 1 && data.framework.size() <= 60
+        && isOptString(data, 'templateId', 80)
+        && data.pythonCode is string && data.pythonCode.size() >= 1 && data.pythonCode.size() <= 60000
+        && isBoundedList(data.inputsConfig, 20)
+        && (data.inputsConfig.size() == 0 || data.inputsConfig[0] is map)
+        && isBoundedList(data.outputsConfig, 12)
+        && (data.outputsConfig.size() == 0 || data.outputsConfig[0] is map)
+        && data.status in ['draft', 'preview', 'published', 'disabled']
+        && data.isPublished is bool
+        && isOptString(data, 'publicSlug', 64)
+        && data.totalVisits is number && data.totalVisits >= 0 && data.totalVisits <= 100000000
+        && isOptString(data, 'modelFileName', 180)
+        && isOptNumber(data, 'modelFileSize', 0, 100000000)
+        && isOptString(data, 'modelFileExt', 20)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRevision(data, projectId) {
+      return data.keys().hasAll(['ownerId', 'projectId', 'summary', 'pythonCode', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'projectId', 'summary', 'pythonCode', 'createdAt'])
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.projectId is string && data.projectId == projectId && isValidId(data.projectId)
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 140
+        && data.pythonCode is string && data.pythonCode.size() >= 1 && data.pythonCode.size() <= 60000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPublicDemo(data, slug) {
+      return data.keys().hasAll([
+          'slug', 'projectId', 'ownerId', 'title', 'description',
+          'pythonCode', 'inputsConfig', 'outputsConfig',
+          'enabled', 'visibility', 'shareMode', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'slug', 'projectId', 'ownerId', 'ownerName', 'title', 'description',
+          'category', 'framework', 'pythonCode', 'inputsConfig', 'outputsConfig',
+          'enabled', 'visibility', 'shareMode', 'expiresAt',
+          'createdAt', 'updatedAt'
+        ])
+        && data.slug is string && data.slug == slug && isValidSlug(data.slug)
+        && data.projectId is string && isValidId(data.projectId)
+        && data.ownerId is string && isValidId(data.ownerId)
+        && isOptString(data, 'ownerName', 80)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.description is string && data.description.size() <= 500
+        && isOptString(data, 'category', 60)
+        && isOptString(data, 'framework', 60)
+        && data.pythonCode is string && data.pythonCode.size() >= 1 && data.pythonCode.size() <= 60000
+        && isBoundedList(data.inputsConfig, 20)
+        && (data.inputsConfig.size() == 0 || data.inputsConfig[0] is map)
+        && isBoundedList(data.outputsConfig, 12)
+        && (data.outputsConfig.size() == 0 || data.outputsConfig[0] is map)
+        && data.enabled is bool
+        && data.visibility in ['public', 'private']
+        && data.shareMode in ['temporary', 'permanent']
+        && isOptString(data, 'expiresAt', 40)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVisitEvent(data, slug) {
+      return data.keys().hasAll(['slug', 'ownerId', 'eventType', 'referrer', 'createdAt'])
+        && data.keys().hasOnly(['slug', 'ownerId', 'eventType', 'referrer', 'createdAt'])
+        && data.slug is string && data.slug == slug && isValidSlug(data.slug)
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.eventType in ['view', 'prediction']
+        && data.referrer is string && data.referrer.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    // -----------------------------------------------------------------------
+    // Read-only connection health probe
+    // -----------------------------------------------------------------------
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // -----------------------------------------------------------------------
+    // PII-isolated private user profiles
+    // -----------------------------------------------------------------------
+    match /users/{userId}/profile/{docId} {
+      allow get: if isSignedIn() && isValidId(userId) && isValidId(docId) && request.auth.uid == userId;
+      allow list: if isSignedIn() && request.auth.uid == userId;
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isValidId(docId)
+        && docId == 'info'
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidUserProfile(incoming(), userId)
+        && isValidId(userId)
+        && isValidId(docId)
+        && docId == 'info'
+        && request.auth.uid == userId
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'email', 'displayName', 'photoURL', 'bio', 'theme', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Projects (strictly owner-scoped)
+    // -----------------------------------------------------------------------
+    match /projects/{projectId} {
+      allow get: if isSignedIn() && isValidId(projectId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(projectId)
+        && isValidProject(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidProject(incoming())
+        && isValidId(projectId)
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'description', 'category', 'framework', 'pythonCode',
+            'inputsConfig', 'outputsConfig', 'status', 'updatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'isPublished', 'publicSlug', 'status', 'updatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'modelFileName', 'modelFileSize', 'modelFileExt', 'updatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'totalVisits', 'updatedAt'
+          ])
+        );
+      allow delete: if isSignedIn() && isValidId(projectId) && existing().ownerId == request.auth.uid;
+
+      // Project revisions subcollection (Master Gate parent lookup)
+      match /revisions/{revisionId} {
+        allow get: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(revisionId)
+          && get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid;
+        allow list: if isSignedIn()
+          && get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid;
+        allow create: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(revisionId)
+          && isValidRevision(incoming(), projectId)
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid;
+        allow update, delete: if false;
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Published public demos (/demo/{slug})
+    // -----------------------------------------------------------------------
+    match /publicDemos/{slug} {
+      allow get: if isValidSlug(slug) && (
+        (existing().enabled == true && existing().visibility == 'public')
+        || (isSignedIn() && existing().ownerId == request.auth.uid)
+      );
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidSlug(slug)
+        && isValidPublicDemo(incoming(), slug)
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/projects/$(incoming().projectId))
+        && get(/databases/$(database)/documents/projects/$(incoming().projectId)).data.ownerId == request.auth.uid;
+      allow update: if isSignedIn()
+        && isValidPublicDemo(incoming(), slug)
+        && isValidSlug(slug)
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().projectId == existing().projectId
+        && incoming().slug == existing().slug
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'ownerName', 'title', 'description', 'category', 'framework',
+          'pythonCode', 'inputsConfig', 'outputsConfig',
+          'enabled', 'visibility', 'shareMode', 'expiresAt', 'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isValidSlug(slug) && existing().ownerId == request.auth.uid;
+
+      // Append-only visitor analytics events
+      match /visits/{visitId} {
+        allow get: if isSignedIn()
+          && isValidSlug(slug)
+          && isValidId(visitId)
+          && get(/databases/$(database)/documents/publicDemos/$(slug)).data.ownerId == request.auth.uid;
+        allow list: if isSignedIn()
+          && get(/databases/$(database)/documents/publicDemos/$(slug)).data.ownerId == request.auth.uid;
+        allow create: if isValidSlug(slug)
+          && isValidId(visitId)
+          && isValidVisitEvent(incoming(), slug)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/publicDemos/$(slug))
+          && get(/databases/$(database)/documents/publicDemos/$(slug)).data.enabled == true
+          && get(/databases/$(database)/documents/publicDemos/$(slug)).data.visibility == 'public'
+          && incoming().ownerId == get(/databases/$(database)/documents/publicDemos/$(slug)).data.ownerId;
+        allow update, delete: if false;
+      }
+    }
+  }
+}

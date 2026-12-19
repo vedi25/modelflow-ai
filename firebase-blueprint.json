@@ -1,0 +1,119 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated developer profile with PII isolation.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "bio": { "type": "string", "maxLength": 400 },
+        "theme": { "type": "string", "enum": ["dark", "light"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "theme", "createdAt", "updatedAt"]
+    },
+    "Project": {
+      "title": "Project",
+      "description": "User-owned Python ML demo project configuration and source code.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 500 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "framework": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "templateId": { "type": "string", "maxLength": 80 },
+        "pythonCode": { "type": "string", "minLength": 1, "maxLength": 60000 },
+        "inputsConfig": { "type": "array", "description": "Configured input component definitions (max 20)." },
+        "outputsConfig": { "type": "array", "description": "Configured output component definitions (max 12)." },
+        "status": { "type": "string", "enum": ["draft", "preview", "published", "disabled"] },
+        "isPublished": { "type": "boolean" },
+        "publicSlug": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]*$" },
+        "totalVisits": { "type": "number" },
+        "modelFileName": { "type": "string", "maxLength": 180 },
+        "modelFileSize": { "type": "number" },
+        "modelFileExt": { "type": "string", "maxLength": 20 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "description", "category", "framework", "pythonCode", "inputsConfig", "outputsConfig", "status", "isPublished", "totalVisits", "createdAt", "updatedAt"]
+    },
+    "ProjectRevision": {
+      "title": "ProjectRevision",
+      "description": "Immutable code history snapshot for a project.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "pythonCode": { "type": "string", "minLength": 1, "maxLength": 60000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "projectId", "summary", "pythonCode", "createdAt"]
+    },
+    "PublicDemo": {
+      "title": "PublicDemo",
+      "description": "Published shareable demo snapshot exposed at /demo/{slug}.",
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerName": { "type": "string", "maxLength": 80 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 500 },
+        "category": { "type": "string", "maxLength": 60 },
+        "framework": { "type": "string", "maxLength": 60 },
+        "pythonCode": { "type": "string", "minLength": 1, "maxLength": 60000 },
+        "inputsConfig": { "type": "array" },
+        "outputsConfig": { "type": "array" },
+        "enabled": { "type": "boolean" },
+        "visibility": { "type": "string", "enum": ["public", "private"] },
+        "shareMode": { "type": "string", "enum": ["temporary", "permanent"] },
+        "expiresAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["slug", "projectId", "ownerId", "title", "description", "pythonCode", "inputsConfig", "outputsConfig", "enabled", "visibility", "shareMode", "createdAt", "updatedAt"]
+    },
+    "DemoVisitEvent": {
+      "title": "DemoVisitEvent",
+      "description": "Append-only visitor analytics event for a published demo.",
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventType": { "type": "string", "enum": ["view", "prediction"] },
+        "referrer": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["slug", "ownerId", "eventType", "referrer", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/profile/{docId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only private user profile document storing PII (email) and UI preferences."
+    },
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/Project" },
+      "description": "Owner-scoped ML demo projects created and managed by signed-in developers."
+    },
+    "/projects/{projectId}/revisions/{revisionId}": {
+      "schema": { "$ref": "#/entities/ProjectRevision" },
+      "description": "Append-only history snapshots tied to the parent project."
+    },
+    "/publicDemos/{slug}": {
+      "schema": { "$ref": "#/entities/PublicDemo" },
+      "description": "Shareable demo configurations publicly readable only by exact slug when enabled and public."
+    },
+    "/publicDemos/{slug}/visits/{visitId}": {
+      "schema": { "$ref": "#/entities/DemoVisitEvent" },
+      "description": "Append-only visitor and prediction analytics events readable only by demo owner."
+    }
+  }
+}
