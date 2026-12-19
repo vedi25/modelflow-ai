@@ -15,6 +15,22 @@ export function PublicDemoPage({ slug, onBack }: PublicDemoPageProps) {
   const [errorMsg, setErrorMsg] = useState('');
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<ExecutionResult | null>(null);
+  const [executionEnabled, setExecutionEnabled] = useState<boolean>(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/health')
+      .then((r) => r.json())
+      .then((data: { executionEnabled?: boolean }) => {
+        if (active) setExecutionEnabled(Boolean(data.executionEnabled));
+      })
+      .catch(() => {
+        if (active) setExecutionEnabled(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -61,7 +77,7 @@ export function PublicDemoPage({ slug, onBack }: PublicDemoPageProps) {
       });
       const data = (await resp.json()) as ExecutionResult;
       setResult(data);
-      if (demo && demo.enabled && demo.visibility === 'public') {
+      if (data.ok && demo && demo.enabled && demo.visibility === 'public') {
         logDemoVisit(demo.slug, demo.ownerId, 'prediction');
       }
       return data;
@@ -145,6 +161,15 @@ export function PublicDemoPage({ slug, onBack }: PublicDemoPageProps) {
               )}
             </div>
 
+            {!executionEnabled && (
+              <div
+                role="status"
+                className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-300"
+              >
+                Python execution is temporarily unavailable while secure execution infrastructure is being configured.
+              </div>
+            )}
+
             <LiveDemoRunner
               title={demo.title}
               description={demo.description}
@@ -153,6 +178,7 @@ export function PublicDemoPage({ slug, onBack }: PublicDemoPageProps) {
               onRun={handleRun}
               running={running}
               result={result}
+              executionDisabled={!executionEnabled}
               onResetResult={() => setResult(null)}
             />
 

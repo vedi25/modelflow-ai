@@ -27,9 +27,13 @@ const FASTAPI_REQUEST_TIMEOUT_MS = Math.max(
 );
 const MAX_CONCURRENT_EXECS = Math.max(1, Math.min(16, Number(process.env.MAX_CONCURRENT_EXECUTIONS || 2)));
 const MIN_ENGINE_SECRET_LENGTH = 32;
-const ALLOW_LOCAL_PYTHON_FALLBACK = process.env.ALLOW_LOCAL_PYTHON_FALLBACK === 'true';
+// Hard server-side kill switch: disabled by default in both dev and production
+const PYTHON_EXECUTION_ENABLED = process.env.PYTHON_EXECUTION_ENABLED === 'true';
+const EXECUTION_DISABLED_MESSAGE =
+  'Python execution is temporarily unavailable while secure execution infrastructure is being configured.';
 const ALLOW_INSECURE_LOCAL_DEV = process.env.ALLOW_INSECURE_LOCAL_DEV === 'true';
-const ALLOW_PICKLE_MODELS = process.env.ALLOW_PICKLE_MODELS === 'true';
+// Pickle/joblib deserialization executes arbitrary Python bytecode and remains disabled
+const ALLOW_PICKLE_MODELS = false;
 const ALLOWED_MODEL_EXTS = new Set(['.pkl', '.joblib', '.h5', '.keras', '.onnx']);
 
 fs.mkdirSync(MODELS_BASE_DIR, { recursive: true });
@@ -253,7 +257,7 @@ const cachedCloudflared = checkCloudflaredInstalled();
 const cachedPackages = detectPythonPackages();
 
 function runPythonScript(
-  scriptName: 'ast_inspector.py' | 'sandbox_runner.py',
+  scriptName: 'ast_inspector.py',
   payload: unknown,
   timeoutMs = EXECUTION_TIMEOUT_MS
 ): Promise<Record<string, unknown>> {
@@ -552,15 +556,12 @@ function evaluateEngineConfig(): EngineConfigStatus {
     return { mode: 'fastapi-engine', validExternal: true };
   }
 
-  // Never silently fall back to local Python execution in production
-  if (IS_PROD && !ALLOW_LOCAL_PYTHON_FALLBACK) {
-    return {
-      mode: 'misconfigured',
-      validExternal: false,
-      error: 'External FastAPI execution engine is not configured for production.',
-    };
-  }
-  return { mode: 'python-sandbox', validExternal: false };
+  // Never fall back to local subprocess execution of user-submitted Python
+  return {
+    mode: 'misconfigured',
+    validExternal: false,
+    error: 'An isolated external FastAPI execution engine is required.',
+  };
 }
 
 const ENGINE_CONFIG = evaluateEngineConfig();
@@ -725,80 +726,57 @@ async function fetchRemoteHealth(): Promise<Record<string, unknown> | null> {
   }
 }
 
+function buildExecutionDisabledResponse(): { status: number; data: Record<string, unknown> } {
+  return {
+    status: 503,
+    data: {
+      ok: false,
+      executionEnabled: false,
+      errorType: 'ExecutionDisabled',
+      error: EXECUTION_DISABLED_MESSAGE,
+    },
+  };
+}
+
 async function executeViaEngine(payload: {
   code: string;
   inputs: unknown[];
   inputSpecs?: unknown[];
   outputSpecs?: unknown[];
   isPublicDemo: boolean;
-  localModel?: { binPath: string; modelId: string; extension: string } | null;
 }): Promise<{ status: number; data: Record<string, unknown> }> {
-  if (ENGINE_CONFIG.mode === 'misconfigured') {
+  // Always enforce the server-side feature flag before any execution call
+  if (!PYTHON_EXECUTION_ENABLED) {
+    return buildExecutionDisabledResponse();
+  }
+
+  if (ENGINE_CONFIG.mode === 'misconfigured' || !ENGINE_CONFIG.validExternal) {
     return {
       status: 503,
       data: {
         ok: false,
+        executionEnabled: PYTHON_EXECUTION_ENABLED,
         engine: 'misconfigured',
         errorType: 'EngineConfigError',
-        error: ENGINE_CONFIG.error || 'Execution engine is misconfigured.',
+        error: ENGINE_CONFIG.error || 'An isolated external execution engine is not configured.',
       },
     };
   }
 
-  if (ENGINE_CONFIG.validExternal) {
-    // Express-local /tmp/modelflow_models files are NOT accessible to an external FastAPI host.
-    // Never send local container filesystem paths to the remote engine.
-    return fetchExternalFastApi(
-      '/api/execute',
-      {
-        code: payload.code,
-        inputs: payload.inputs,
-        inputSpecs: payload.inputSpecs,
-        outputSpecs: payload.outputSpecs,
-        modelRef: null,
-        isPublicDemo: payload.isPublicDemo,
-      },
-      FASTAPI_REQUEST_TIMEOUT_MS
-    );
-  }
-
-  if (activeExecutions >= MAX_CONCURRENT_EXECS) {
-    return {
-      status: 429,
-      data: {
-        ok: false,
-        engine: 'python-sandbox',
-        errorType: 'ConcurrencyLimit',
-        error: 'Execution engine is busy. Please retry in a moment.',
-      },
-    };
-  }
-
-  activeExecutions += 1;
-  try {
-    const allowModelLoading = !payload.isPublicDemo && Boolean(payload.localModel);
-    const allowPickle = allowModelLoading && ALLOW_PICKLE_MODELS;
-    const result = await runPythonScript(
-      'sandbox_runner.py',
-      {
-        code: payload.code,
-        inputs: payload.inputs,
-        inputSpecs: payload.inputSpecs,
-        outputSpecs: payload.outputSpecs,
-        modelPath: allowModelLoading ? payload.localModel?.binPath : null,
-        modelsRoot: allowModelLoading ? MODELS_BASE_DIR : null,
-        allowModelLoading,
-        allowPickle,
-        timeoutSec: EXECUTION_TIMEOUT_MS / 1000,
-        memoryMb: 256,
-        engine: 'python-sandbox',
-      },
-      EXECUTION_TIMEOUT_MS
-    );
-    return { status: result.ok ? 200 : 400, data: result };
-  } finally {
-    activeExecutions -= 1;
-  }
+  // Express-local /tmp/modelflow_models files are NOT accessible to an external FastAPI host.
+  // Never send local container filesystem paths to the remote engine and never fall back to local subprocess execution.
+  return fetchExternalFastApi(
+    '/api/execute',
+    {
+      code: payload.code,
+      inputs: payload.inputs,
+      inputSpecs: payload.inputSpecs,
+      outputSpecs: payload.outputSpecs,
+      modelRef: null,
+      isPublicDemo: payload.isPublicDemo,
+    },
+    FASTAPI_REQUEST_TIMEOUT_MS
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -873,6 +851,7 @@ app.get('/api/health', async (_req, res) => {
     const reachable = Boolean(remote && remote.remoteReachable === true);
     res.json({
       ok: reachable,
+      executionEnabled: PYTHON_EXECUTION_ENABLED,
       executionEngine: 'fastapi-engine',
       remoteReachable: reachable,
       pythonVersion: reachable ? (remote?.pythonVersion as string | null) : null,
@@ -884,36 +863,39 @@ app.get('/api/health', async (_req, res) => {
         : EXECUTION_TIMEOUT_MS / 1000,
       memoryLimitMb: reachable ? (remote?.memoryLimitMb as number) : 0,
       authConfigured: remote?.authConfigured,
-      pickleEnabled: Boolean(remote?.pickleEnabled),
+      pickleEnabled: false,
     });
     return;
   }
 
   if (ENGINE_CONFIG.mode === 'misconfigured') {
-    res.status(503).json({
-      ok: false,
-      executionEngine: 'misconfigured',
-      error: ENGINE_CONFIG.error,
+    res.status(PYTHON_EXECUTION_ENABLED ? 503 : 200).json({
+      ok: !PYTHON_EXECUTION_ENABLED,
+      executionEnabled: PYTHON_EXECUTION_ENABLED,
+      executionEngine: PYTHON_EXECUTION_ENABLED ? 'misconfigured' : 'disabled',
+      error: PYTHON_EXECUTION_ENABLED ? ENGINE_CONFIG.error : EXECUTION_DISABLED_MESSAGE,
       pythonVersion: null,
       cloudflaredInstalled: cachedCloudflared,
       packages: {},
       maxUploadMb: MAX_UPLOAD_BYTES / (1024 * 1024),
       executionTimeoutSec: EXECUTION_TIMEOUT_MS / 1000,
       memoryLimitMb: 0,
+      pickleEnabled: false,
     });
     return;
   }
 
   res.json({
     ok: true,
-    executionEngine: 'python-sandbox',
+    executionEnabled: PYTHON_EXECUTION_ENABLED,
+    executionEngine: 'disabled',
     pythonVersion: cachedPythonVersion,
     cloudflaredInstalled: cachedCloudflared,
     packages: cachedPackages,
     maxUploadMb: MAX_UPLOAD_BYTES / (1024 * 1024),
     executionTimeoutSec: EXECUTION_TIMEOUT_MS / 1000,
     memoryLimitMb: 256,
-    pickleEnabled: ALLOW_PICKLE_MODELS,
+    pickleEnabled: false,
   });
 });
 
@@ -954,31 +936,39 @@ app.post('/api/python/inspect', requireAuth, createRateLimiter(30), async (req, 
   res.json(result);
 });
 
+// Explicitly block /api/execute on the Express frontend server as well
+app.all('/api/execute', createRateLimiter(30), (_req, res) => {
+  const { status, data } = buildExecutionDisabledResponse();
+  res.status(status).json(data);
+});
+
 app.post('/api/python/execute', requireAuth, createRateLimiter(30), async (req: AuthedRequest, res) => {
+  if (!PYTHON_EXECUTION_ENABLED) {
+    const { status, data } = buildExecutionDisabledResponse();
+    res.status(status).json(data);
+    return;
+  }
   const parsed = ExecuteSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ ok: false, error: 'Invalid execution request payload.' });
     return;
   }
-  if (ENGINE_CONFIG.mode === 'python-sandbox' && !cachedPythonVersion) {
-    res.status(503).json({ ok: false, error: 'Python 3 interpreter is not available on the server.' });
-    return;
-  }
-  const localModel = ENGINE_CONFIG.mode === 'python-sandbox'
-    ? resolveLocalUserModel(req.user?.uid || '', parsed.data.projectId, parsed.data.modelId)
-    : null;
   const { status, data } = await executeViaEngine({
     code: parsed.data.code,
     inputs: parsed.data.inputs,
     inputSpecs: parsed.data.inputSpecs,
     outputSpecs: parsed.data.outputSpecs,
     isPublicDemo: false,
-    localModel,
   });
   res.status(status).json(data);
 });
 
 app.post('/api/demo/:slug/predict', createRateLimiter(30), async (req, res) => {
+  if (!PYTHON_EXECUTION_ENABLED) {
+    const { status, data } = buildExecutionDisabledResponse();
+    res.status(status).json(data);
+    return;
+  }
   const slug = String(req.params.slug || '');
   if (!SAFE_ID_RE.test(slug)) {
     res.status(400).json({ ok: false, error: 'Invalid demo link identifier.' });
@@ -1012,7 +1002,6 @@ app.post('/api/demo/:slug/predict', createRateLimiter(30), async (req, res) => {
     inputSpecs: Array.isArray(demo.inputsConfig) ? demo.inputsConfig : undefined,
     outputSpecs: Array.isArray(demo.outputsConfig) ? demo.outputsConfig : undefined,
     isPublicDemo: true,
-    localModel: null,
   });
   res.status(status).json(data);
 });

@@ -581,6 +581,16 @@ app.launch(share=True)
         })}
       </div>
 
+      {/* Execution kill-switch notice */}
+      {health?.executionEnabled !== true && (
+        <div
+          role="status"
+          className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-300"
+        >
+          Python execution is temporarily unavailable while secure execution infrastructure is being configured.
+        </div>
+      )}
+
       {/* Active Studio Panel */}
       {tab === 'code' && (
         <PythonCodeEditor
@@ -1061,6 +1071,7 @@ app.launch(share=True)
           onRun={handleRunPrediction}
           running={running}
           result={execResult}
+          executionDisabled={health?.executionEnabled !== true}
           onResetResult={() => setExecResult(null)}
         />
       </div>

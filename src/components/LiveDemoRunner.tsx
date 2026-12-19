@@ -32,6 +32,8 @@ interface LiveDemoRunnerProps {
   running?: boolean;
   result?: ExecutionResult | null;
   onResetResult?: () => void;
+  executionDisabled?: boolean;
+  disabledMessage?: string;
 }
 
 function getInitialValue(comp: ComponentConfig): unknown {
@@ -257,6 +259,8 @@ export function LiveDemoRunner({
   running = false,
   result,
   onResetResult,
+  executionDisabled = false,
+  disabledMessage = 'Python execution is temporarily unavailable while secure execution infrastructure is being configured.',
 }: LiveDemoRunnerProps) {
   const [values, setValues] = useState<unknown[]>(() => inputsConfig.map(getInitialValue));
   const [localPreviews, setLocalPreviews] = useState<Record<number, string>>({});
@@ -495,11 +499,15 @@ export function LiveDemoRunner({
           <div className="flex items-center gap-2.5 pt-2">
             <button
               type="submit"
-              disabled={running}
-              className="flex-1 inline-flex items-center justify-center gap-2 h-10 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium transition-colors disabled:opacity-60 whitespace-nowrap"
+              disabled={running || executionDisabled}
+              className="flex-1 inline-flex items-center justify-center gap-2 h-10 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium transition-colors disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
             >
               <Play className="w-4 h-4" />
-              {running ? 'Running Python...' : 'Run Prediction'}
+              {executionDisabled
+                ? 'Execution Temporarily Unavailable'
+                : running
+                ? 'Running Python...'
+                : 'Run Prediction'}
             </button>
             <button
               type="button"
@@ -534,9 +542,13 @@ export function LiveDemoRunner({
 
           {!result && !running && (
             <div className="rounded-lg border border-dashed border-slate-200 dark:border-slate-800 p-8 text-center space-y-1.5">
-              <p className="text-sm font-medium text-slate-600 dark:text-slate-300">Ready to run</p>
+              <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
+                {executionDisabled ? 'Execution paused' : 'Ready to run'}
+              </p>
               <p className="text-xs text-slate-500">
-                Adjust the inputs and click Run Prediction to execute Python in the isolated sandbox.
+                {executionDisabled
+                  ? disabledMessage
+                  : 'Adjust the inputs and click Run Prediction to execute Python in the isolated sandbox.'}
               </p>
             </div>
           )}

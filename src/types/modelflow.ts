@@ -177,7 +177,12 @@ export type NavSection =
 
 export interface ServerHealthInfo {
   ok: boolean;
+  executionEnabled?: boolean;
   executionEngine?: string;
+  remoteReachable?: boolean;
+  authConfigured?: boolean;
+  pickleEnabled?: boolean;
+  error?: string;
   pythonVersion: string | null;
   cloudflaredInstalled: boolean;
   packages: Record<string, boolean>;

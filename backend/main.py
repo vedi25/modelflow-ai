@@ -34,6 +34,11 @@ INSPECTOR_SCRIPT = SDK_DIR / "ast_inspector.py"
 MIN_SECRET_LENGTH = 32
 ENGINE_SECRET = os.environ.get("FASTAPI_ENGINE_SECRET", "")
 ALLOW_INSECURE_LOCAL_DEV = os.environ.get("ALLOW_INSECURE_LOCAL_DEV", "").lower() == "true"
+# Hard server-side kill switch: disabled by default until OS-level isolation is deployed
+PYTHON_EXECUTION_ENABLED = os.environ.get("PYTHON_EXECUTION_ENABLED", "false").lower() == "true"
+EXECUTION_DISABLED_MESSAGE = (
+    "Python execution is temporarily unavailable while secure execution infrastructure is being configured."
+)
 
 EXECUTION_TIMEOUT_SEC = max(1, min(15, int(os.environ.get("EXECUTION_TIMEOUT_SEC", "5"))))
 MEMORY_LIMIT_MB = max(128, min(2048, int(os.environ.get("MEMORY_LIMIT_MB", "512"))))
@@ -134,12 +139,11 @@ def resolve_scoped_model_path(model_ref: Optional[ModelRef], is_public_demo: boo
     if ext not in ALLOWED_MODEL_EXTS:
         raise HTTPException(status_code=400, detail=f"Unsupported model extension '{ext}'.")
     if ext in (".pkl", ".joblib"):
-        # Pickle/joblib deserialization executes arbitrary Python bytecode and is blocked unless explicitly enabled.
-        if os.environ.get("ALLOW_PICKLE_MODELS", "").lower() != "true":
-            raise HTTPException(
-                status_code=403,
-                detail=f"Loading {ext} models is disabled on this engine because pickle deserialization executes arbitrary code.",
-            )
+        # Pickle/joblib deserialization executes arbitrary Python bytecode and is unconditionally disabled.
+        raise HTTPException(
+            status_code=403,
+            detail=f"Loading {ext} models is disabled because pickle deserialization executes arbitrary code.",
+        )
 
     for ident in (model_ref.ownerId, model_ref.projectId, model_ref.modelId):
         if not SAFE_ID_RE.match(ident):
@@ -266,13 +270,14 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "engine": "fastapi-engine",
+        "executionEnabled": PYTHON_EXECUTION_ENABLED,
         "authConfigured": _validate_secret_config(),
         "pythonVersion": f"Python {sys.version.split()[0]}",
         "packages": installed_packages(),
         "executionTimeoutSec": EXECUTION_TIMEOUT_SEC,
         "memoryLimitMb": MEMORY_LIMIT_MB,
         "maxConcurrentExecutions": MAX_CONCURRENT_EXECUTIONS,
-        "pickleEnabled": os.environ.get("ALLOW_PICKLE_MODELS", "").lower() == "true",
+        "pickleEnabled": False,
     }
 
 
@@ -297,6 +302,17 @@ def execute_code(
     _request: Request,
     x_modelflow_engine_key: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
+    if not PYTHON_EXECUTION_ENABLED:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "ok": False,
+                "engine": "fastapi-engine",
+                "executionEnabled": False,
+                "errorType": "ExecutionDisabled",
+                "error": EXECUTION_DISABLED_MESSAGE,
+            },
+        )
     verify_engine_key(x_modelflow_engine_key)
 
     resolved_model_path = resolve_scoped_model_path(req.modelRef, is_public_demo=req.isPublicDemo)
@@ -307,10 +323,6 @@ def execute_code(
             detail="Execution engine concurrency limit reached. Please retry in a moment.",
         )
     try:
-        allow_pickle = (
-            not req.isPublicDemo
-            and os.environ.get("ALLOW_PICKLE_MODELS", "").lower() == "true"
-        )
         payload = {
             "code": req.code,
             "inputs": req.inputs,
@@ -319,7 +331,7 @@ def execute_code(
             "modelPath": resolved_model_path,
             "modelsRoot": str(MODELS_ROOT),
             "allowModelLoading": not req.isPublicDemo,
-            "allowPickle": allow_pickle,
+            "allowPickle": False,
             "timeoutSec": EXECUTION_TIMEOUT_SEC,
             "memoryMb": MEMORY_LIMIT_MB,
             "engine": "fastapi-engine",
