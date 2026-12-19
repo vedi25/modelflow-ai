@@ -21,6 +21,15 @@ const MODELS_BASE_DIR = path.resolve(os.tmpdir(), 'modelflow_models');
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
 const MAX_CODE_CHARS = 60_000;
 const EXECUTION_TIMEOUT_MS = 5000;
+const FASTAPI_REQUEST_TIMEOUT_MS = Math.max(
+  EXECUTION_TIMEOUT_MS + 3000,
+  Math.min(60_000, Number(process.env.FASTAPI_REQUEST_TIMEOUT_MS || 25_000))
+);
+const MAX_CONCURRENT_EXECS = Math.max(1, Math.min(16, Number(process.env.MAX_CONCURRENT_EXECUTIONS || 2)));
+const MIN_ENGINE_SECRET_LENGTH = 32;
+const ALLOW_LOCAL_PYTHON_FALLBACK = process.env.ALLOW_LOCAL_PYTHON_FALLBACK === 'true';
+const ALLOW_INSECURE_LOCAL_DEV = process.env.ALLOW_INSECURE_LOCAL_DEV === 'true';
+const ALLOW_PICKLE_MODELS = process.env.ALLOW_PICKLE_MODELS === 'true';
 const ALLOWED_MODEL_EXTS = new Set(['.pkl', '.joblib', '.h5', '.keras', '.onnx']);
 
 fs.mkdirSync(MODELS_BASE_DIR, { recursive: true });
@@ -137,15 +146,39 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
 }
 
 // ---------------------------------------------------------------------------
-// Simple sliding-window rate limiter per IP
+// Bounded, expiring sliding-window rate limiter per IP
 // ---------------------------------------------------------------------------
+const MAX_RATE_BUCKETS = 5000;
+const RATE_WINDOW_MS = 60_000;
 const rateBuckets = new Map<string, number[]>();
+let lastRatePrune = Date.now();
+
+function pruneRateBuckets(now: number) {
+  const cutoff = now - RATE_WINDOW_MS;
+  for (const [k, timestamps] of rateBuckets.entries()) {
+    const active = timestamps.filter((t) => t > cutoff);
+    if (active.length === 0) {
+      rateBuckets.delete(k);
+    } else {
+      rateBuckets.set(k, active);
+    }
+  }
+  while (rateBuckets.size > MAX_RATE_BUCKETS) {
+    const oldestKey = rateBuckets.keys().next().value;
+    if (!oldestKey) break;
+    rateBuckets.delete(oldestKey);
+  }
+  lastRatePrune = now;
+}
 
 function createRateLimiter(maxPerMinute: number) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const key = `${req.path}:${req.ip || 'unknown'}`;
     const now = Date.now();
-    const cutoff = now - 60_000;
+    if (now - lastRatePrune > RATE_WINDOW_MS || rateBuckets.size > MAX_RATE_BUCKETS) {
+      pruneRateBuckets(now);
+    }
+    const key = `${req.path}:${req.ip || 'unknown'}`;
+    const cutoff = now - RATE_WINDOW_MS;
     const recent = (rateBuckets.get(key) || []).filter((t) => t > cutoff);
     if (recent.length >= maxPerMinute) {
       res.status(429).json({
@@ -155,10 +188,14 @@ function createRateLimiter(maxPerMinute: number) {
       return;
     }
     recent.push(now);
+    // Refresh insertion order for FIFO eviction when capped
+    rateBuckets.delete(key);
     rateBuckets.set(key, recent);
     next();
   };
 }
+
+let activeExecutions = 0;
 
 // ---------------------------------------------------------------------------
 // Helpers for safe path confinement & Python execution
@@ -231,13 +268,32 @@ function runPythonScript(
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mf_exec_'));
     const child = spawn('python3', ['-I', scriptPath], {
       cwd: workDir,
+      detached: true,
       env: {
-        PATH: process.env.PATH || '/usr/bin:/bin',
+        PATH: '/usr/local/bin:/usr/bin:/bin',
         PYTHONDONTWRITEBYTECODE: '1',
         PYTHONNOUSERSITE: '1',
+        HOME: workDir,
+        TMPDIR: workDir,
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+
+    const killProcessGroup = () => {
+      if (child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+          return;
+        } catch {
+          // fallback below
+        }
+      }
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    };
 
     let stdout = '';
     let stderr = '';
@@ -254,7 +310,7 @@ function runPythonScript(
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      child.kill('SIGKILL');
+      killProcessGroup();
       cleanup();
       resolve({
         ok: false,
@@ -455,26 +511,74 @@ const PublicPredictSchema = z.object({
 
 const FASTAPI_ENGINE_URL = (process.env.FASTAPI_ENGINE_URL || '').trim().replace(/\/+$/, '');
 const FASTAPI_ENGINE_SECRET = process.env.FASTAPI_ENGINE_SECRET || '';
+const HAS_FASTAPI_URL_CONFIG = Boolean(FASTAPI_ENGINE_URL);
 
-function isValidFastApiUrl(urlStr: string): boolean {
-  if (!urlStr) return false;
-  try {
-    const u = new URL(urlStr);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-    // Block cloud metadata IP
-    if (u.hostname === '169.254.169.254') return false;
-    return true;
-  } catch {
-    return false;
-  }
+interface EngineConfigStatus {
+  mode: 'fastapi-engine' | 'python-sandbox' | 'misconfigured';
+  validExternal: boolean;
+  error?: string;
 }
 
-const USE_EXTERNAL_FASTAPI = isValidFastApiUrl(FASTAPI_ENGINE_URL);
+function evaluateEngineConfig(): EngineConfigStatus {
+  if (HAS_FASTAPI_URL_CONFIG) {
+    let parsed: URL;
+    try {
+      parsed = new URL(FASTAPI_ENGINE_URL);
+    } catch {
+      return { mode: 'misconfigured', validExternal: false, error: 'FASTAPI_ENGINE_URL is not a valid URL.' };
+    }
+    if (parsed.hostname === '169.254.169.254') {
+      return { mode: 'misconfigured', validExternal: false, error: 'FASTAPI_ENGINE_URL host is blocked.' };
+    }
+    const isLocalHost = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+    if (parsed.protocol !== 'https:') {
+      if (IS_PROD || !(isLocalHost && ALLOW_INSECURE_LOCAL_DEV)) {
+        return {
+          mode: 'misconfigured',
+          validExternal: false,
+          error: 'FASTAPI_ENGINE_URL must use https:// for external backend connections.',
+        };
+      }
+    }
+    if (FASTAPI_ENGINE_SECRET.length < MIN_ENGINE_SECRET_LENGTH) {
+      if (IS_PROD || !(isLocalHost && ALLOW_INSECURE_LOCAL_DEV)) {
+        return {
+          mode: 'misconfigured',
+          validExternal: false,
+          error: `FASTAPI_ENGINE_SECRET must be configured with at least ${MIN_ENGINE_SECRET_LENGTH} characters.`,
+        };
+      }
+    }
+    return { mode: 'fastapi-engine', validExternal: true };
+  }
 
-function resolveUserModelPath(uid: string, projectId?: string, modelId?: string): string | null {
-  if (!uid || !projectId || !SAFE_ID_RE.test(projectId)) return null;
+  // Never silently fall back to local Python execution in production
+  if (IS_PROD && !ALLOW_LOCAL_PYTHON_FALLBACK) {
+    return {
+      mode: 'misconfigured',
+      validExternal: false,
+      error: 'External FastAPI execution engine is not configured for production.',
+    };
+  }
+  return { mode: 'python-sandbox', validExternal: false };
+}
+
+const ENGINE_CONFIG = evaluateEngineConfig();
+
+function resolveLocalUserModel(
+  uid: string,
+  projectId?: string,
+  modelId?: string
+): { binPath: string; modelId: string; extension: string } | null {
+  if (!uid || !projectId || !SAFE_ID_RE.test(uid) || !SAFE_ID_RE.test(projectId)) return null;
   const targetDir = resolveSafePath(MODELS_BASE_DIR, uid, projectId);
   if (!targetDir || !fs.existsSync(targetDir)) return null;
+
+  try {
+    if (fs.lstatSync(targetDir).isSymbolicLink()) return null;
+  } catch {
+    return null;
+  }
 
   let chosenMetaFile: string | null = null;
   if (modelId && SAFE_ID_RE.test(modelId)) {
@@ -491,15 +595,133 @@ function resolveUserModelPath(uid: string, projectId?: string, modelId?: string)
 
   if (!chosenMetaFile || !chosenMetaFile.startsWith(targetDir + path.sep)) return null;
   try {
+    if (fs.lstatSync(chosenMetaFile).isSymbolicLink()) return null;
     const meta = JSON.parse(fs.readFileSync(chosenMetaFile, 'utf8'));
     const ext = typeof meta.extension === 'string' && ALLOWED_MODEL_EXTS.has(meta.extension) ? meta.extension : '';
     const id = typeof meta.modelId === 'string' && SAFE_ID_RE.test(meta.modelId) ? meta.modelId : '';
     if (!ext || !id) return null;
     const binPath = path.resolve(targetDir, `${id}${ext}`);
     if (!binPath.startsWith(targetDir + path.sep) || !fs.existsSync(binPath)) return null;
-    return binPath;
+    if (fs.lstatSync(binPath).isSymbolicLink()) return null;
+    const realBase = fs.realpathSync(MODELS_BASE_DIR);
+    const realBin = fs.realpathSync(binPath);
+    if (!realBin.startsWith(realBase + path.sep)) return null;
+    return { binPath: realBin, modelId: id, extension: ext };
   } catch {
     return null;
+  }
+}
+
+async function parseEngineResponse(resp: globalThis.Response): Promise<Record<string, unknown>> {
+  const contentType = resp.headers.get('content-type') || '';
+  const rawText = await resp.text();
+  if (!contentType.toLowerCase().includes('application/json')) {
+    return {
+      ok: false,
+      engine: 'fastapi-engine',
+      errorType: resp.status === 502 || resp.status === 503 || resp.status === 504 ? 'EngineUnavailable' : 'InvalidEngineResponse',
+      error: `FastAPI engine returned HTTP ${resp.status} with non-JSON response (${resp.statusText || 'unexpected body'}). The service may be cold-starting or restarting.`,
+    };
+  }
+  try {
+    const json = JSON.parse(rawText) as Record<string, unknown>;
+    if (!resp.ok && json.detail && typeof json.detail === 'object') {
+      return json.detail as Record<string, unknown>;
+    }
+    if (!resp.ok && typeof json.detail === 'string') {
+      return {
+        ok: false,
+        engine: 'fastapi-engine',
+        errorType: resp.status === 401 ? 'EngineAuthError' : resp.status === 429 ? 'EngineBusy' : 'EngineError',
+        error: json.detail,
+      };
+    }
+    return json;
+  } catch {
+    return {
+      ok: false,
+      engine: 'fastapi-engine',
+      errorType: 'InvalidEngineResponse',
+      error: `FastAPI engine returned malformed JSON (HTTP ${resp.status}).`,
+    };
+  }
+}
+
+async function fetchExternalFastApi(
+  endpoint: '/api/execute' | '/api/inspect',
+  body: unknown,
+  timeoutMs: number
+): Promise<{ status: number; data: Record<string, unknown> }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (FASTAPI_ENGINE_SECRET) {
+      headers['X-ModelFlow-Engine-Key'] = FASTAPI_ENGINE_SECRET;
+    }
+    const resp = await fetch(`${FASTAPI_ENGINE_URL}${endpoint}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    const data = await parseEngineResponse(resp);
+    return { status: resp.status, data };
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    return {
+      status: isAbort ? 504 : 502,
+      data: {
+        ok: false,
+        engine: 'fastapi-engine',
+        errorType: isAbort ? 'EngineTimeout' : 'EngineConnectionError',
+        error: isAbort
+          ? `FastAPI engine request timed out after ${Math.round(timeoutMs / 1000)}s (the host may be waking from sleep).`
+          : err instanceof Error
+            ? `FastAPI engine unreachable: ${err.message}`
+            : 'FastAPI engine unreachable.',
+      },
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+interface RemoteHealthCache {
+  fetchedAt: number;
+  data: Record<string, unknown>;
+}
+let remoteHealthCache: RemoteHealthCache | null = null;
+
+async function fetchRemoteHealth(): Promise<Record<string, unknown> | null> {
+  if (!ENGINE_CONFIG.validExternal) return null;
+  if (remoteHealthCache && Date.now() - remoteHealthCache.fetchedAt < 15_000) {
+    return remoteHealthCache.data;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const resp = await fetch(`${FASTAPI_ENGINE_URL}/health`, { signal: controller.signal });
+    const contentType = resp.headers.get('content-type') || '';
+    if (!resp.ok || !contentType.toLowerCase().includes('application/json')) {
+      return { remoteReachable: false, remoteStatus: resp.status };
+    }
+    const json = (await resp.json()) as Record<string, unknown>;
+    const normalized = {
+      remoteReachable: true,
+      pythonVersion: typeof json.pythonVersion === 'string' ? json.pythonVersion : null,
+      packages: json.packages && typeof json.packages === 'object' ? json.packages : {},
+      executionTimeoutSec: typeof json.executionTimeoutSec === 'number' ? json.executionTimeoutSec : EXECUTION_TIMEOUT_MS / 1000,
+      memoryLimitMb: typeof json.memoryLimitMb === 'number' ? json.memoryLimitMb : 512,
+      authConfigured: typeof json.authConfigured === 'boolean' ? json.authConfigured : undefined,
+      pickleEnabled: typeof json.pickleEnabled === 'boolean' ? json.pickleEnabled : false,
+    };
+    remoteHealthCache = { fetchedAt: Date.now(), data: normalized };
+    return normalized;
+  } catch {
+    return { remoteReachable: false, remoteStatus: 0 };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -508,49 +730,75 @@ async function executeViaEngine(payload: {
   inputs: unknown[];
   inputSpecs?: unknown[];
   outputSpecs?: unknown[];
-  modelPath?: string | null;
-}): Promise<Record<string, unknown>> {
-  if (USE_EXTERNAL_FASTAPI) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), EXECUTION_TIMEOUT_MS + 2000);
-    try {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (FASTAPI_ENGINE_SECRET) {
-        headers['X-ModelFlow-Engine-Key'] = FASTAPI_ENGINE_SECRET;
-      }
-      const resp = await fetch(`${FASTAPI_ENGINE_URL}/api/execute`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      const json = (await resp.json()) as Record<string, unknown>;
-      if (!resp.ok && json.detail && typeof json.detail === 'object') {
-        return json.detail as Record<string, unknown>;
-      }
-      return json;
-    } catch (err) {
-      return {
+  isPublicDemo: boolean;
+  localModel?: { binPath: string; modelId: string; extension: string } | null;
+}): Promise<{ status: number; data: Record<string, unknown> }> {
+  if (ENGINE_CONFIG.mode === 'misconfigured') {
+    return {
+      status: 503,
+      data: {
         ok: false,
-        engine: 'fastapi-engine',
-        errorType: 'EngineConnectionError',
-        error: err instanceof Error ? `FastAPI engine unreachable: ${err.message}` : 'FastAPI engine unreachable.',
-      };
-    } finally {
-      clearTimeout(timer);
-    }
+        engine: 'misconfigured',
+        errorType: 'EngineConfigError',
+        error: ENGINE_CONFIG.error || 'Execution engine is misconfigured.',
+      },
+    };
   }
 
-  return runPythonScript(
-    'sandbox_runner.py',
-    {
-      ...payload,
-      timeoutSec: EXECUTION_TIMEOUT_MS / 1000,
-      memoryMb: 256,
-      engine: 'python-sandbox',
-    },
-    EXECUTION_TIMEOUT_MS
-  );
+  if (ENGINE_CONFIG.validExternal) {
+    // Express-local /tmp/modelflow_models files are NOT accessible to an external FastAPI host.
+    // Never send local container filesystem paths to the remote engine.
+    return fetchExternalFastApi(
+      '/api/execute',
+      {
+        code: payload.code,
+        inputs: payload.inputs,
+        inputSpecs: payload.inputSpecs,
+        outputSpecs: payload.outputSpecs,
+        modelRef: null,
+        isPublicDemo: payload.isPublicDemo,
+      },
+      FASTAPI_REQUEST_TIMEOUT_MS
+    );
+  }
+
+  if (activeExecutions >= MAX_CONCURRENT_EXECS) {
+    return {
+      status: 429,
+      data: {
+        ok: false,
+        engine: 'python-sandbox',
+        errorType: 'ConcurrencyLimit',
+        error: 'Execution engine is busy. Please retry in a moment.',
+      },
+    };
+  }
+
+  activeExecutions += 1;
+  try {
+    const allowModelLoading = !payload.isPublicDemo && Boolean(payload.localModel);
+    const allowPickle = allowModelLoading && ALLOW_PICKLE_MODELS;
+    const result = await runPythonScript(
+      'sandbox_runner.py',
+      {
+        code: payload.code,
+        inputs: payload.inputs,
+        inputSpecs: payload.inputSpecs,
+        outputSpecs: payload.outputSpecs,
+        modelPath: allowModelLoading ? payload.localModel?.binPath : null,
+        modelsRoot: allowModelLoading ? MODELS_BASE_DIR : null,
+        allowModelLoading,
+        allowPickle,
+        timeoutSec: EXECUTION_TIMEOUT_MS / 1000,
+        memoryMb: 256,
+        engine: 'python-sandbox',
+      },
+      EXECUTION_TIMEOUT_MS
+    );
+    return { status: result.ok ? 200 : 400, data: result };
+  } finally {
+    activeExecutions -= 1;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -619,16 +867,53 @@ app.use((_req, res, next) => {
   next();
 });
 
-app.get('/api/health', (_req, res) => {
+app.get('/api/health', async (_req, res) => {
+  if (ENGINE_CONFIG.validExternal) {
+    const remote = await fetchRemoteHealth();
+    const reachable = Boolean(remote && remote.remoteReachable === true);
+    res.json({
+      ok: reachable,
+      executionEngine: 'fastapi-engine',
+      remoteReachable: reachable,
+      pythonVersion: reachable ? (remote?.pythonVersion as string | null) : null,
+      cloudflaredInstalled: cachedCloudflared,
+      packages: reachable ? (remote?.packages as Record<string, boolean>) : {},
+      maxUploadMb: MAX_UPLOAD_BYTES / (1024 * 1024),
+      executionTimeoutSec: reachable
+        ? (remote?.executionTimeoutSec as number)
+        : EXECUTION_TIMEOUT_MS / 1000,
+      memoryLimitMb: reachable ? (remote?.memoryLimitMb as number) : 0,
+      authConfigured: remote?.authConfigured,
+      pickleEnabled: Boolean(remote?.pickleEnabled),
+    });
+    return;
+  }
+
+  if (ENGINE_CONFIG.mode === 'misconfigured') {
+    res.status(503).json({
+      ok: false,
+      executionEngine: 'misconfigured',
+      error: ENGINE_CONFIG.error,
+      pythonVersion: null,
+      cloudflaredInstalled: cachedCloudflared,
+      packages: {},
+      maxUploadMb: MAX_UPLOAD_BYTES / (1024 * 1024),
+      executionTimeoutSec: EXECUTION_TIMEOUT_MS / 1000,
+      memoryLimitMb: 0,
+    });
+    return;
+  }
+
   res.json({
     ok: true,
-    executionEngine: USE_EXTERNAL_FASTAPI ? 'fastapi-engine' : 'python-sandbox',
+    executionEngine: 'python-sandbox',
     pythonVersion: cachedPythonVersion,
     cloudflaredInstalled: cachedCloudflared,
     packages: cachedPackages,
     maxUploadMb: MAX_UPLOAD_BYTES / (1024 * 1024),
     executionTimeoutSec: EXECUTION_TIMEOUT_MS / 1000,
     memoryLimitMb: 256,
+    pickleEnabled: ALLOW_PICKLE_MODELS,
   });
 });
 
@@ -642,10 +927,23 @@ app.get('/api/tunnel/status', (_req, res) => {
   });
 });
 
-app.post('/api/python/inspect', createRateLimiter(60), async (req, res) => {
+app.post('/api/python/inspect', requireAuth, createRateLimiter(30), async (req, res) => {
   const parsed = InspectSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ ok: false, error: 'Invalid code payload.' });
+    return;
+  }
+  if (ENGINE_CONFIG.mode === 'misconfigured') {
+    res.status(503).json({ ok: false, error: ENGINE_CONFIG.error || 'Execution engine misconfigured.' });
+    return;
+  }
+  if (ENGINE_CONFIG.validExternal) {
+    const { status, data } = await fetchExternalFastApi(
+      '/api/inspect',
+      { code: parsed.data.code },
+      Math.min(FASTAPI_REQUEST_TIMEOUT_MS, 15_000)
+    );
+    res.status(status).json(data);
     return;
   }
   if (!cachedPythonVersion) {
@@ -662,23 +960,22 @@ app.post('/api/python/execute', requireAuth, createRateLimiter(30), async (req: 
     res.status(400).json({ ok: false, error: 'Invalid execution request payload.' });
     return;
   }
-  if (!USE_EXTERNAL_FASTAPI && !cachedPythonVersion) {
+  if (ENGINE_CONFIG.mode === 'python-sandbox' && !cachedPythonVersion) {
     res.status(503).json({ ok: false, error: 'Python 3 interpreter is not available on the server.' });
     return;
   }
-  const modelPath = resolveUserModelPath(
-    req.user?.uid || '',
-    parsed.data.projectId,
-    parsed.data.modelId
-  );
-  const result = await executeViaEngine({
+  const localModel = ENGINE_CONFIG.mode === 'python-sandbox'
+    ? resolveLocalUserModel(req.user?.uid || '', parsed.data.projectId, parsed.data.modelId)
+    : null;
+  const { status, data } = await executeViaEngine({
     code: parsed.data.code,
     inputs: parsed.data.inputs,
     inputSpecs: parsed.data.inputSpecs,
     outputSpecs: parsed.data.outputSpecs,
-    modelPath,
+    isPublicDemo: false,
+    localModel,
   });
-  res.status(result.ok ? 200 : 400).json(result);
+  res.status(status).json(data);
 });
 
 app.post('/api/demo/:slug/predict', createRateLimiter(30), async (req, res) => {
@@ -709,13 +1006,15 @@ app.post('/api/demo/:slug/predict', createRateLimiter(30), async (req, res) => {
     res.status(400).json({ ok: false, error: 'Published demo contains no runnable Python code.' });
     return;
   }
-  const result = await executeViaEngine({
+  const { status, data } = await executeViaEngine({
     code,
     inputs: parsed.data.inputs,
     inputSpecs: Array.isArray(demo.inputsConfig) ? demo.inputsConfig : undefined,
     outputSpecs: Array.isArray(demo.outputsConfig) ? demo.outputsConfig : undefined,
+    isPublicDemo: true,
+    localModel: null,
   });
-  res.status(result.ok ? 200 : 400).json(result);
+  res.status(status).json(data);
 });
 
 // Model upload endpoints (authenticated + strictly confined paths)

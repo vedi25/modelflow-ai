@@ -1,9 +1,9 @@
 """Isolated Python execution runner for ModelFlow AI.
 
-Executes user prediction functions (either wrapped in mf.Interface(...) or
-standalone Python functions matched automatically to configured UI components)
-with strict AST allowlisting, memory/CPU resource limits, disabled dangerous
-builtins, input validation, and structured output formatting.
+Defense-in-depth note: AST filtering, import allowlisting, and restricted
+Python builtins are NOT a standalone security boundary for untrusted Python
+code. True isolation requires OS-level sandboxing (e.g., nsjail, bubblewrap,
+gVisor, or separate secret-free worker containers with no network access).
 """
 
 import ast
@@ -21,6 +21,8 @@ SDK_DIR = os.path.dirname(os.path.abspath(__file__))
 if SDK_DIR not in sys.path:
     sys.path.insert(0, SDK_DIR)
 
+# Intentionally excludes 'time' (blocks time.sleep / blocking calls) and 'string'
+# (blocks string.Formatter traversal).
 ALLOWED_MODULES = {
     "modelflow",
     "math",
@@ -29,11 +31,9 @@ ALLOWED_MODULES = {
     "re",
     "json",
     "datetime",
-    "time",
     "collections",
     "itertools",
     "functools",
-    "string",
     "textwrap",
     "decimal",
     "fractions",
@@ -44,7 +44,7 @@ ALLOWED_MODULES = {
     "dataclasses",
     "enum",
     "copy",
-    # Optional ML libraries (allowed when actually installed in the runtime)
+    # Optional ML libraries (allowed only when installed in the runtime)
     "numpy",
     "pandas",
     "sklearn",
@@ -55,7 +55,7 @@ ALLOWED_MODULES = {
     "PIL",
 }
 
-BLOCKED_CALL_NAMES = {
+BLOCKED_NAMES = {
     "eval",
     "exec",
     "compile",
@@ -66,11 +66,48 @@ BLOCKED_CALL_NAMES = {
     "globals",
     "locals",
     "vars",
+    "dir",
     "getattr",
     "setattr",
     "delattr",
+    "hasattr",
+    "format",
+    "type",
+    "object",
+    "issubclass",
+    "memoryview",
+    "super",
+    "help",
+    "exit",
+    "quit",
 }
 
+BLOCKED_ATTR_NAMES = {
+    "format",
+    "format_map",
+    "mro",
+    "subclasses",
+    "f_globals",
+    "f_locals",
+    "f_builtins",
+    "f_back",
+    "f_code",
+    "gi_frame",
+    "gi_code",
+    "cr_frame",
+    "cr_code",
+    "ag_frame",
+    "ag_code",
+    "tb_frame",
+    "tb_next",
+    "func_globals",
+    "func_code",
+    "im_func",
+    "im_self",
+    "im_class",
+}
+
+ALLOWED_MODEL_EXTS = {".pkl", ".joblib", ".h5", ".keras", ".onnx"}
 FALLBACK_FN_NAMES = ("predict", "inference", "run", "classify", "forecast")
 
 
@@ -102,8 +139,7 @@ def validate_ast(code: str):
                 root = alias.name.split(".")[0]
                 if root not in ALLOWED_MODULES:
                     raise PermissionError(
-                        f"Import '{root}' is not allowed in the isolated sandbox. "
-                        f"Deploy the FastAPI backend locally to run arbitrary packages."
+                        f"Import '{root}' is not allowed in the isolated sandbox."
                     )
         elif isinstance(node, ast.ImportFrom):
             if node.level and node.level > 0:
@@ -120,10 +156,14 @@ def validate_ast(code: str):
                     raise PermissionError(
                         f"Access to dunder attribute '{node.attr}' is restricted."
                     )
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id in BLOCKED_CALL_NAMES:
+            if node.attr in BLOCKED_ATTR_NAMES:
                 raise PermissionError(
-                    f"Builtin '{node.func.id}()' is disabled inside the isolated sandbox."
+                    f"Access to attribute or method '{node.attr}' is restricted in the sandbox."
+                )
+        elif isinstance(node, ast.Name):
+            if node.id in BLOCKED_NAMES:
+                raise PermissionError(
+                    f"Builtin or identifier '{node.id}' is disabled inside the isolated sandbox."
                 )
     return tree
 
@@ -131,20 +171,18 @@ def validate_ast(code: str):
 def safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     root = name.split(".")[0]
     if level != 0 or root not in ALLOWED_MODULES:
-        raise ImportError(
-            f"Module '{name}' is blocked in the sandbox."
-        )
+        raise ImportError(f"Module '{name}' is blocked in the sandbox.")
     return __import__(name, globals, locals, fromlist, level)
 
 
 def build_safe_builtins():
     safe_names = [
         "abs", "all", "any", "bool", "bytes", "callable", "chr", "complex",
-        "dict", "divmod", "enumerate", "filter", "float", "format", "frozenset",
-        "hasattr", "hash", "hex", "int", "isinstance", "issubclass", "iter",
-        "len", "list", "map", "max", "min", "next", "object", "oct", "ord",
+        "dict", "divmod", "enumerate", "filter", "float", "frozenset",
+        "hash", "hex", "int", "isinstance", "iter",
+        "len", "list", "map", "max", "min", "next", "oct", "ord",
         "pow", "print", "range", "repr", "reversed", "round", "set", "slice",
-        "sorted", "str", "sum", "tuple", "type", "zip",
+        "sorted", "str", "sum", "tuple", "zip",
         "Exception", "ValueError", "TypeError", "KeyError", "IndexError",
         "RuntimeError", "ZeroDivisionError", "AttributeError", "True", "False", "None",
     ]
@@ -216,30 +254,77 @@ def build_output_component(mf, spec: dict, fallback_idx: int):
     return cls(label=label)
 
 
-def make_model_loader(model_path: str | None):
-    """Safe read-only loader restricted to the server-verified project artifact."""
+def _format_user_traceback(exc: BaseException):
+    """Return only user_script.py frames to avoid leaking server filesystem paths."""
+    frames = [
+        f"  Line {frame.lineno} in {frame.name}: {frame.line or ''}"
+        for frame in traceback.extract_tb(exc.__traceback__)
+        if frame.filename == "user_script.py"
+    ]
+    line_no = None
+    for frame in reversed(traceback.extract_tb(exc.__traceback__)):
+        if frame.filename == "user_script.py":
+            line_no = frame.lineno
+            break
+    summary = "\n".join(frames[-5:])
+    if summary:
+        tb = f"Traceback (user script):\n{summary}\n{type(exc).__name__}: {exc}"
+    else:
+        tb = f"{type(exc).__name__}: {exc}"
+    return line_no, tb
+
+
+def make_model_loader(
+    model_path: str | None,
+    models_root: str | None,
+    allow_model_loading: bool,
+    allow_pickle: bool,
+):
+    """Read-only loader confined strictly to models_root with symlink & pickle guards."""
     def load_model(path_override: str | None = None):
+        if not allow_model_loading:
+            raise PermissionError("Model artifact loading is disabled for this execution context.")
         target = model_path
         if path_override and path_override != model_path:
             raise PermissionError("load_model() can only load the project's attached model artifact.")
-        if not target or not os.path.isfile(target):
+        if not target:
             raise FileNotFoundError(
-                "No model artifact attached to this project. Upload a .pkl, .joblib, .h5, .keras, or .onnx file in the Model File tab."
+                "No model artifact attached to this project on the active execution engine."
             )
-        ext = os.path.splitext(target)[1].lower()
-        if ext == ".joblib":
-            import joblib
-            return joblib.load(target)
-        if ext == ".pkl":
+        if not models_root:
+            raise PermissionError("Approved model storage directory is not configured.")
+        if os.path.islink(target):
+            raise PermissionError("Symlinks are not permitted in model storage paths.")
+
+        real_root = os.path.realpath(models_root)
+        real_target = os.path.realpath(target)
+        try:
+            common = os.path.commonpath([real_root, real_target])
+        except ValueError as exc:
+            raise PermissionError("Model path escapes approved storage directory.") from exc
+        if common != real_root or not os.path.isfile(real_target):
+            raise PermissionError("Model path escapes approved storage directory.")
+
+        ext = os.path.splitext(real_target)[1].lower()
+        if ext not in ALLOWED_MODEL_EXTS:
+            raise ValueError(f"Unsupported model extension: {ext}")
+        if ext in (".pkl", ".joblib"):
+            if not allow_pickle:
+                raise PermissionError(
+                    f"Loading {ext} models is disabled because pickle deserialization executes arbitrary code."
+                )
+            if ext == ".joblib":
+                import joblib
+                return joblib.load(real_target)
             import pickle
-            with open(target, "rb") as fh:
+            with open(real_target, "rb") as fh:
                 return pickle.load(fh)
         if ext in (".h5", ".keras"):
             import tensorflow as tf
-            return tf.keras.models.load_model(target)
+            return tf.keras.models.load_model(real_target)
         if ext == ".onnx":
             import onnxruntime as ort
-            return ort.InferenceSession(target)
+            return ort.InferenceSession(real_target)
         raise ValueError(f"Unsupported model extension: {ext}")
     return load_model
 
@@ -256,6 +341,9 @@ def main():
     input_specs = payload.get("inputSpecs") or []
     output_specs = payload.get("outputSpecs") or []
     model_path = payload.get("modelPath") or None
+    models_root = payload.get("modelsRoot") or None
+    allow_model_loading = bool(payload.get("allowModelLoading", False))
+    allow_pickle = bool(payload.get("allowPickle", False))
     engine_name = str(payload.get("engine") or "python-sandbox")
     start = time.perf_counter()
 
@@ -308,8 +396,13 @@ def main():
     namespace = {
         "__builtins__": build_safe_builtins(),
         "__name__": "__main__",
-        "MODEL_PATH": model_path,
-        "load_model": make_model_loader(model_path),
+        "MODEL_PATH": model_path if allow_model_loading else None,
+        "load_model": make_model_loader(
+            model_path=model_path,
+            models_root=models_root,
+            allow_model_loading=allow_model_loading,
+            allow_pickle=allow_pickle,
+        ),
     }
 
     try:
@@ -326,8 +419,7 @@ def main():
                     "errorType": "ModuleNotFoundError",
                     "error": (
                         f"{exc}. This third-party Python package is not installed in the "
-                        "active execution environment. Deploy the included FastAPI backend "
-                        "(backend/Dockerfile) or run locally via modelflow-sdk-1.0.0.zip."
+                        "active execution environment."
                     ),
                     "stdout": stdout_buf.getvalue()[:4000],
                     "stderr": stderr_buf.getvalue()[:4000],
@@ -338,12 +430,7 @@ def main():
         return
     except Exception as exc:
         mf.Interface.launch = orig_launch
-        tb = traceback.format_exc(limit=5)
-        line_no = None
-        for frame in reversed(traceback.extract_tb(exc.__traceback__)):
-            if frame.filename == "user_script.py":
-                line_no = frame.lineno
-                break
+        line_no, tb = _format_user_traceback(exc)
         print(
             json.dumps(
                 {
@@ -361,14 +448,12 @@ def main():
         )
         return
 
-    # 1. Prefer explicit mf.Interface(...) instance if user script defines one
     interface = None
     for val in namespace.values():
         if isinstance(val, mf.Interface):
             interface = val
             break
 
-    # 2. Otherwise match configured UI components directly to the prediction function
     if interface is None:
         fn = None
         for name in FALLBACK_FN_NAMES:
@@ -378,7 +463,12 @@ def main():
                 break
         if fn is None:
             for k, v in namespace.items():
-                if not k.startswith("_") and callable(v) and getattr(v, "__module__", None) != "modelflow.components" and k != "load_model":
+                if (
+                    not k.startswith("_")
+                    and callable(v)
+                    and getattr(v, "__module__", None) != "modelflow.components"
+                    and k != "load_model"
+                ):
                     fn = v
                     break
 
@@ -413,6 +503,14 @@ def main():
 
     with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
         result = interface.predict(input_values)
+
+    if not result.get("ok") and isinstance(result.get("traceback"), str):
+        safe_lines = [
+            line for line in result["traceback"].splitlines()
+            if ("File \"user_script.py\"" in line)
+            or (not line.lstrip().startswith("File \"") and "modelflow_sdk" not in line and "/app/" not in line)
+        ]
+        result["traceback"] = "\n".join(safe_lines[-8:]) if safe_lines else f"{result.get('errorType', 'Error')}: {result.get('error', '')}"
 
     mf.Interface.launch = orig_launch
     duration_ms = round((time.perf_counter() - start) * 1000, 2)

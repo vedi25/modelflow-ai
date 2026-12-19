@@ -197,9 +197,13 @@ export function StudioView({
   const handleInspect = async () => {
     setInspectReport('Inspecting Python AST...');
     try {
+      const authHeaders = await getAuthBearerHeader();
       const resp = await fetch('/api/python/inspect', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
         body: JSON.stringify({ code: pythonCode }),
       });
       const data = await resp.json();
