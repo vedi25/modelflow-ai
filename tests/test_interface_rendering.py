@@ -217,12 +217,150 @@ def test_frontend_wiring():
     assert "title={launchedInterface?.title || name || 'Untitled Demo'}" in studio_src
     assert "executionMode: 'interface'" in studio_src
     assert "executionMode: 'script'" in studio_src
+    assert "missing-interface-metadata-notice" in studio_src
+    assert "interfaceMetadataSupported" in studio_src
 
     runner_src = open(os.path.join(REPO_ROOT, "src/components/LiveDemoRunner.tsx"), encoding="utf-8").read()
     assert "comp.type === 'textbox'" in runner_src
     assert "item.type === 'text'" in runner_src
     assert "Run Prediction" in runner_src
-    print("PASS StudioView + LiveDemoRunner wired to render returned interface metadata and run predictions")
+    print("PASS StudioView + LiveDemoRunner wired to render returned interface metadata and show diagnostic if missing")
+
+
+def test_stale_modelflow_module_reset():
+    """Ensure a pre-existing modelflow stub in sys.modules cannot hide _registry."""
+    payload_b64 = base64.b64encode(
+        json.dumps(
+            {
+                "code": USER_SNIPPET,
+                "inputs": [],
+                "inputSpecs": [],
+                "outputSpecs": [],
+                "executionMode": "script",
+                "isPublicDemo": False,
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+    preamble = (
+        "import sys, types\n"
+        "stale = types.ModuleType('modelflow')\n"
+        "class _OldIface:\n"
+        "    def __init__(self, **kw): pass\n"
+        "    def launch(self): return None\n"
+        "stale.Interface = _OldIface\n"
+        "stale.Textbox = lambda **kw: None\n"
+        "sys.modules['modelflow'] = stale\n"
+    )
+    script = preamble + e2b_runner._E2B_BOOTSTRAP_TEMPLATE.replace("__PAYLOAD_B64__", payload_b64)
+    proc = subprocess.run([sys.executable, "-I", "-c", script], text=True, capture_output=True, timeout=10)
+    assert proc.returncode == 0, f"Bootstrap failed with stale module: {proc.stderr}"
+    parsed = None
+    for line in proc.stdout.splitlines():
+        if e2b_runner._RESULT_MARKER in line:
+            parsed = json.loads(line.split(e2b_runner._RESULT_MARKER, 1)[1].strip())
+            break
+    assert parsed is not None and parsed["ok"] is True
+    assert parsed["interface"]["launched"] is True
+    assert parsed["interface"]["inputs"][0]["label"] == "Enter your name"
+    print("PASS stale sys.modules['modelflow'] is cleanly replaced per execution")
+
+
+def test_health_capability_flags_and_proxy_flow():
+    assert e2b_runner.RUNNER_VERSION == "2.2.0"
+    assert e2b_runner.INTERFACE_METADATA_SUPPORTED is True
+
+    main_src = open(os.path.join(REPO_ROOT, "backend/main.py"), encoding="utf-8").read()
+    assert "version=RUNNER_VERSION" in main_src
+    assert '"runnerVersion": RUNNER_VERSION' in main_src
+    assert '"interfaceMetadataSupported": INTERFACE_METADATA_SUPPORTED' in main_src
+    assert '"pickleEnabled": False' in main_src
+
+    try:
+        from backend import main as fastapi_main  # noqa: E402
+    except ModuleNotFoundError:
+        fastapi_main = None
+
+    if fastapi_main is not None:
+        assert fastapi_main.app.version == e2b_runner.RUNNER_VERSION
+        health_data = fastapi_main.health()
+        assert health_data["runnerVersion"] == e2b_runner.RUNNER_VERSION
+        assert health_data["interfaceMetadataSupported"] is True
+        assert health_data["pickleEnabled"] is False
+
+    server_src = open(os.path.join(REPO_ROOT, "server.ts"), encoding="utf-8").read()
+    assert "return json;" in server_src
+    assert "res.status(status).json(data);" in server_src
+    assert "runnerVersion:" in server_src
+    assert "interfaceMetadataSupported:" in server_src
+    assert "executionMode: payload.isPublicDemo ? 'interface' : payload.executionMode || 'interface'" in server_src
+    print("PASS backend/main.py /health exposes runnerVersion & interfaceMetadataSupported and server.ts preserves response")
+
+
+def test_full_response_pipeline_through_execution_service():
+    """Exercise bootstrap -> _extract_result_from_execution -> executionService.parseExecutionResponse."""
+    payload_b64 = base64.b64encode(
+        json.dumps(
+            {
+                "code": USER_SNIPPET,
+                "inputs": [],
+                "inputSpecs": [],
+                "outputSpecs": [],
+                "executionMode": "script",
+                "isPublicDemo": False,
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+    script = e2b_runner._E2B_BOOTSTRAP_TEMPLATE.replace("__PAYLOAD_B64__", payload_b64)
+    proc = subprocess.run([sys.executable, "-I", "-c", script], text=True, capture_output=True, timeout=10)
+    assert proc.returncode == 0, proc.stderr
+
+    fake_exec = types.SimpleNamespace(
+        logs=types.SimpleNamespace(stdout=[proc.stdout], stderr=[proc.stderr]),
+        results=[],
+        error=None,
+        text=None,
+    )
+    extracted = e2b_runner._extract_result_from_execution(fake_exec, "")
+    assert extracted["ok"] is True
+    assert isinstance(extracted.get("interface"), dict)
+
+    # Verify src/services/executionService.ts parseExecutionResponse preserves interface verbatim
+    exec_svc_src = open(os.path.join(REPO_ROOT, "src/services/executionService.ts"), encoding="utf-8").read()
+    assert "const parsed = JSON.parse(rawText) as ExecutionResult;" in exec_svc_src
+    assert "return parsed;" in exec_svc_src
+    assert "return await parseExecutionResponse(resp);" in exec_svc_src
+
+    start = exec_svc_src.index("export async function parseExecutionResponse(")
+    end = exec_svc_src.index("export async function executePythonCode(")
+    fn_src = (
+        exec_svc_src[start:end]
+        .replace("export async function parseExecutionResponse(resp: Response): Promise<ExecutionResult>", "async function parseExecutionResponse(resp)")
+        .replace("JSON.parse(rawText) as ExecutionResult", "JSON.parse(rawText)")
+    )
+    js_check = (
+        fn_src
+        + "\n(async () => {\n"
+        + f"  const raw = {json.dumps(json.dumps(extracted))};\n"
+        + "  const resp = new Response(raw, { status: 200, headers: { 'Content-Type': 'application/json' } });\n"
+        + "  const out = await parseExecutionResponse(resp);\n"
+        + "  if (!out.ok || !out.interface || out.interface.launched !== true) { process.exit(2); }\n"
+        + "  if (out.interface.inputs?.[0]?.type !== 'textbox' || out.interface.inputs?.[0]?.label !== 'Enter your name') { process.exit(3); }\n"
+        + "  if (out.interface.outputs?.[0]?.type !== 'text' || out.interface.outputs?.[0]?.label !== 'Greeting') { process.exit(4); }\n"
+        + "  if (!String(out.outputs?.[0]?.value || '').includes('Interface ready')) { process.exit(5); }\n"
+        + "  console.log('JS_PARSE_OK');\n"
+        + "})().catch((err) => { console.error(err); process.exit(1); });\n"
+    )
+    js_proc = subprocess.run(
+        ["node", "-e", js_check],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert js_proc.returncode == 0 and "JS_PARSE_OK" in js_proc.stdout, (
+        f"parseExecutionResponse check failed (rc={js_proc.returncode}): {js_proc.stderr} {js_proc.stdout}"
+    )
+    print("PASS full pipeline (bootstrap -> _extract_result_from_execution -> parseExecutionResponse) preserves interface metadata")
 
 
 def main():
@@ -231,6 +369,9 @@ def main():
     test_all_components_and_launched_precedence()
     test_normal_script_unchanged()
     test_server_side_metadata_sanitization()
+    test_stale_modelflow_module_reset()
+    test_health_capability_flags_and_proxy_flow()
+    test_full_response_pipeline_through_execution_service()
     test_frontend_wiring()
     print("\nINTERFACE_RENDERING_TESTS_COMPLETE")
 

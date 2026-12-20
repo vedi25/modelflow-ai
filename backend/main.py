@@ -28,6 +28,8 @@ from pydantic import BaseModel, Field
 
 from backend.e2b_runner import (
     ALLOWED_PACKAGES,
+    INTERFACE_METADATA_SUPPORTED,
+    RUNNER_VERSION,
     execute_in_e2b,
     is_e2b_api_key_configured,
     is_e2b_sdk_installed,
@@ -120,7 +122,7 @@ async def _lifespan(_app: Any):
 
 app = FastAPI(
     title="ModelFlow AI Execution Engine",
-    version="2.1.0",
+    version=RUNNER_VERSION,
     description="FastAPI gateway for isolated Python execution via E2B Code Interpreter sandboxes.",
     lifespan=_lifespan,
 )
@@ -238,6 +240,8 @@ def health() -> Dict[str, Any]:
         "e2bProbeDurationMs": probe["durationMs"],
         "e2bProbeError": probe["error"],
         "e2bReady": PYTHON_EXECUTION_ENABLED and sdk_installed and api_key_set and not probe_blocking,
+        "runnerVersion": RUNNER_VERSION,
+        "interfaceMetadataSupported": INTERFACE_METADATA_SUPPORTED,
         "authConfigured": _validate_secret_config(),
         "pythonVersion": f"Python {sys.version.split()[0]}",
         "allowedPackages": sorted(ALLOWED_PACKAGES),

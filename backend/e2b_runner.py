@@ -25,6 +25,9 @@ import time
 import types
 from typing import Any, Dict, List, Optional, Sequence
 
+RUNNER_VERSION = "2.2.0"
+INTERFACE_METADATA_SUPPORTED = True
+
 ALLOWED_PACKAGES = {
     "numpy",
     "pandas",
@@ -371,9 +374,8 @@ def _build_modelflow_module():
         setattr(mod, cls.__name__, cls)
     return mod
 
-if "modelflow" not in sys.modules:
-    sys.modules["modelflow"] = _build_modelflow_module()
-_mf = sys.modules["modelflow"]
+_mf = _build_modelflow_module()
+sys.modules["modelflow"] = _mf
 
 def _build_in(spec, idx):
     t = str(spec.get("type") or "textbox").lower()

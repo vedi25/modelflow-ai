@@ -865,6 +865,20 @@ app.launch(share=True)
                             : JSON.stringify(editorResult.outputs[0].value, null, 2)
                           : 'Code executed successfully (no output printed).')}
                     </pre>
+                    {!editorResult.interface &&
+                      /\b(?:mf|modelflow)\.Interface\s*\(/.test(pythonCode) && (
+                        <div
+                          data-testid="missing-interface-metadata-notice"
+                          className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2"
+                        >
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                          <span>
+                            {health?.interfaceMetadataSupported === true
+                              ? 'Your script executed without returning interface metadata. Ensure mf.Interface(...) is called without raising an exception.'
+                              : 'The connected execution backend did not return interface metadata (missing interfaceMetadataSupported on /health). Push and redeploy the latest backend/e2b_runner.py and backend/main.py to Render to enable automatic Live Preview rendering.'}
+                          </span>
+                        </div>
+                      )}
                     {(editorResult.outputs || [])
                       .filter(
                         (o) =>

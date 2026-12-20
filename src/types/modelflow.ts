@@ -198,6 +198,8 @@ export interface ServerHealthInfo {
   e2bProbeDurationMs?: number | null;
   e2bProbeError?: string | null;
   e2bReady?: boolean;
+  runnerVersion?: string | null;
+  interfaceMetadataSupported?: boolean;
   allowedPackages?: string[];
   authConfigured?: boolean;
   pickleEnabled?: boolean;
