@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 
 from backend.e2b_runner import (
     ALLOWED_PACKAGES,
+    IMAGE_SERIALIZATION_SUPPORTED,
     INTERFACE_METADATA_SUPPORTED,
     RUNNER_VERSION,
     execute_in_e2b,
@@ -242,6 +243,7 @@ def health() -> Dict[str, Any]:
         "e2bReady": PYTHON_EXECUTION_ENABLED and sdk_installed and api_key_set and not probe_blocking,
         "runnerVersion": RUNNER_VERSION,
         "interfaceMetadataSupported": INTERFACE_METADATA_SUPPORTED,
+        "imageSerializationSupported": IMAGE_SERIALIZATION_SUPPORTED,
         "authConfigured": _validate_secret_config(),
         "pythonVersion": f"Python {sys.version.split()[0]}",
         "allowedPackages": sorted(ALLOWED_PACKAGES),

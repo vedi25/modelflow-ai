@@ -112,6 +112,12 @@ export interface ExecutionOutputItem {
   type: OutputComponentType;
   label: string;
   value: unknown;
+  mimeType?: string;
+  width?: number;
+  height?: number;
+  mode?: string;
+  sizeBytes?: number;
+  error?: string;
 }
 
 export interface ExecutionInterfaceSpec {
@@ -200,6 +206,7 @@ export interface ServerHealthInfo {
   e2bReady?: boolean;
   runnerVersion?: string | null;
   interfaceMetadataSupported?: boolean;
+  imageSerializationSupported?: boolean;
   allowedPackages?: string[];
   authConfigured?: boolean;
   pickleEnabled?: boolean;

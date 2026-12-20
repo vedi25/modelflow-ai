@@ -388,18 +388,146 @@ class Text(Component):
 class Image(Component):
     component_type = "image"
     direction = "output"
+    MAX_IMAGE_BYTES = 4 * 1024 * 1024
+    MAX_IMAGE_PIXELS = 25_000_000
+    ALLOWED_MIME_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+
+    @staticmethod
+    def _is_pil_image(obj: Any) -> bool:
+        mod_name = getattr(type(obj), "__module__", "") or ""
+        if not mod_name.startswith("PIL"):
+            return False
+        sz = getattr(obj, "size", None)
+        return callable(getattr(obj, "save", None)) and isinstance(sz, tuple) and len(sz) == 2
+
+    @staticmethod
+    def _detect_bytes_mime(raw: bytes) -> Optional[str]:
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if raw.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if raw.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            return "image/webp"
+        return None
+
+    def _is_safe_url(self, val: Any) -> bool:
+        if not isinstance(val, str):
+            return False
+        s = val.strip()
+        if s.startswith(("https://", "http://")):
+            return True
+        if s.startswith("data:image/"):
+            semi = s.find(";base64,")
+            if semi == -1:
+                return False
+            mime = s[5:semi].lower()
+            if mime == "image/jpg":
+                mime = "image/jpeg"
+            return mime in self.ALLOWED_MIME_TYPES
+        return False
 
     def process_output(self, result: Any) -> Dict[str, Any]:
-        if isinstance(result, dict):
-            return {"type": "image", "label": self.label, "value": result}
-        if isinstance(result, (bytes, bytearray)):
-            encoded = base64.b64encode(result).decode("ascii")
+        if result is None:
+            return {"type": "image", "label": self.label, "value": None, "error": "No image returned."}
+        if self._is_pil_image(result):
+            import io
+            try:
+                w, h = int(result.size[0]), int(result.size[1])
+            except Exception:
+                return {"type": "image", "label": self.label, "value": None, "error": "Invalid image dimensions."}
+            if w <= 0 or h <= 0:
+                return {"type": "image", "label": self.label, "value": None, "error": "Image must have positive width and height."}
+            if w * h > self.MAX_IMAGE_PIXELS:
+                return {"type": "image", "label": self.label, "value": None, "error": f"Image dimensions ({w}x{h}) exceed the maximum supported size."}
+            mode = str(getattr(result, "mode", "unknown"))[:20]
+            target = result
+            buf = io.BytesIO()
+            try:
+                if mode in ("CMYK", "YCbCr", "LAB", "HSV", "F", "I"):
+                    target = result.convert("RGB")
+                target.save(buf, format="PNG")
+            except Exception:
+                try:
+                    conv_mode = "RGBA" if "A" in mode else "RGB"
+                    target = result.convert(conv_mode)
+                    buf = io.BytesIO()
+                    target.save(buf, format="PNG")
+                except Exception as exc:
+                    return {
+                        "type": "image",
+                        "label": self.label,
+                        "value": None,
+                        "error": f"Unsupported image mode or format ({mode}): {type(exc).__name__}.",
+                        "width": w,
+                        "height": h,
+                        "mode": mode,
+                    }
+            raw_png = buf.getvalue()
+            if not raw_png:
+                return {"type": "image", "label": self.label, "value": None, "error": "Image serialization produced empty data."}
+            if len(raw_png) > self.MAX_IMAGE_BYTES:
+                return {
+                    "type": "image",
+                    "label": self.label,
+                    "value": None,
+                    "error": f"Encoded image ({len(raw_png) // 1024} KB) exceeds the 4 MB limit.",
+                    "width": w,
+                    "height": h,
+                    "mode": mode,
+                }
+            encoded = base64.b64encode(raw_png).decode("ascii")
             return {
                 "type": "image",
                 "label": self.label,
                 "value": f"data:image/png;base64,{encoded}",
+                "mimeType": "image/png",
+                "width": w,
+                "height": h,
+                "mode": mode,
+                "sizeBytes": len(raw_png),
             }
-        return {"type": "image", "label": self.label, "value": str(result or "")}
+        if isinstance(result, (bytes, bytearray)):
+            raw = bytes(result)
+            mime = self._detect_bytes_mime(raw)
+            if mime is None:
+                return {"type": "image", "label": self.label, "value": None, "error": "Unsupported binary image format. Return a PIL Image or PNG/JPEG/GIF/WebP bytes."}
+            if len(raw) > self.MAX_IMAGE_BYTES:
+                return {"type": "image", "label": self.label, "value": None, "error": f"Encoded image ({len(raw) // 1024} KB) exceeds the 4 MB limit."}
+            encoded = base64.b64encode(raw).decode("ascii")
+            return {
+                "type": "image",
+                "label": self.label,
+                "value": f"data:{mime};base64,{encoded}",
+                "mimeType": mime,
+                "sizeBytes": len(raw),
+            }
+        if isinstance(result, dict):
+            candidate = result.get("dataUrl") or result.get("url") or result.get("value")
+            if self._is_safe_url(candidate):
+                out: Dict[str, Any] = {"type": "image", "label": self.label, "value": candidate.strip()}
+                for k in ("mimeType", "width", "height", "mode", "sizeBytes"):
+                    if result.get(k) is not None:
+                        out[k] = result[k]
+                return out
+            if result.get("error"):
+                return {"type": "image", "label": self.label, "value": None, "error": str(result["error"])[:300]}
+            return {"type": "image", "label": self.label, "value": None, "error": "Invalid image dictionary payload."}
+        if isinstance(result, str):
+            s = result.strip()
+            if self._is_safe_url(s):
+                out = {"type": "image", "label": self.label, "value": s}
+                if s.startswith("data:image/"):
+                    mime = s[5:s.find(";base64,")].lower()
+                    out["mimeType"] = "image/jpeg" if mime == "image/jpg" else mime
+                return out
+            if s.startswith(("/tmp/", "/var/", "/home/", "/root/", "/app/", "/usr/", "/etc/", "/opt/")):
+                return {"type": "image", "label": self.label, "value": None, "error": "Local filesystem paths cannot be rendered directly."}
+            if s.startswith("<PIL."):
+                return {"type": "image", "label": self.label, "value": None, "error": "Unable to serialize PIL Image object."}
+            return {"type": "image", "label": self.label, "value": None, "error": "Unsupported image output value."}
+        return {"type": "image", "label": self.label, "value": None, "error": f"Unsupported image output type: {type(result).__name__}."}
 
 
 class Audio(Component):

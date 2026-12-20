@@ -20,7 +20,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { PythonCodeEditor } from './PythonCodeEditor';
-import { LiveDemoRunner } from './LiveDemoRunner';
+import { LiveDemoRunner, resolveImageOutput } from './LiveDemoRunner';
 import { getAuthBearerHeader } from '../lib/firebase';
 import { executePythonCode } from '../services/executionService';
 import {
@@ -880,27 +880,38 @@ app.launch(share=True)
                         </div>
                       )}
                     {(editorResult.outputs || [])
-                      .filter(
-                        (o) =>
-                          o.type === 'image' &&
-                          typeof o.value === 'string' &&
-                          (o.value.startsWith('data:image/') ||
-                            o.value.startsWith('https://') ||
-                            o.value.startsWith('http://'))
-                      )
-                      .map((img, i) => (
-                        <div
-                          key={i}
-                          className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-2"
-                        >
-                          <img
-                            src={String(img.value)}
-                            alt={img.label || `Plot ${i + 1}`}
-                            referrerPolicy="no-referrer"
-                            className="max-h-72 rounded-md mx-auto object-contain"
-                          />
-                        </div>
-                      ))}
+                      .filter((o) => o.type === 'image')
+                      .map((img, i) => {
+                        const resolved = resolveImageOutput(img);
+                        if (!resolved.src) return null;
+                        const meta = [
+                          resolved.mimeType ? resolved.mimeType.replace('image/', '').toUpperCase() : null,
+                          resolved.width && resolved.height ? `${resolved.width} × ${resolved.height}` : null,
+                          resolved.mode || null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ');
+                        return (
+                          <div
+                            key={i}
+                            className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 overflow-hidden"
+                          >
+                            <div className="p-2">
+                              <img
+                                src={resolved.src}
+                                alt={img.label || `Plot ${i + 1}`}
+                                referrerPolicy="no-referrer"
+                                className="max-h-72 rounded-md mx-auto object-contain"
+                              />
+                            </div>
+                            {meta && (
+                              <div className="px-3 py-1.5 border-t border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-950/50 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                                {meta}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     {editorResult.stderr && (
                       <div className="space-y-1">
                         <div className="text-[11px] font-mono text-amber-600 dark:text-amber-400">stderr</div>

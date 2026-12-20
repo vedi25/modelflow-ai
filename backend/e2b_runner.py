@@ -25,8 +25,9 @@ import time
 import types
 from typing import Any, Dict, List, Optional, Sequence
 
-RUNNER_VERSION = "2.2.0"
+RUNNER_VERSION = "2.3.0"
 INTERFACE_METADATA_SUPPORTED = True
+IMAGE_SERIALIZATION_SUPPORTED = True
 
 ALLOWED_PACKAGES = {
     "numpy",
@@ -49,6 +50,14 @@ PACKAGE_IMPORT_MAP = {
 PKG_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,40}$")
 MAX_OUTPUT_CHARS = 16_000
 MAX_PNG_COUNT = 4
+MAX_IMAGE_BYTES = 4 * 1024 * 1024
+MAX_IMAGE_PIXELS = 25_000_000
+ALLOWED_IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+SAFE_IMAGE_DATA_URL_RE = re.compile(
+    r"^data:(image/(?:png|jpeg|jpg|gif|webp));base64,[A-Za-z0-9+/=]+$",
+    re.IGNORECASE,
+)
+INTERNAL_PATH_RE = re.compile(r"^(?:/(?:tmp|var|home|root|app|usr|etc|opt|proc|sys|mnt|data)/|[A-Za-z]:\\)")
 ALLOWED_INPUT_TYPES = {
     "textbox",
     "number",
@@ -266,12 +275,163 @@ def _build_modelflow_module():
         def process_output(self, result):
             return {"type": "text", "label": self.label, "value": "" if result is None else str(result)}
 
+    _MAX_IMG_BYTES = 4 * 1024 * 1024
+    _MAX_IMG_PIXELS = 25_000_000
+    _ALLOWED_IMG_MIMES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+
+    def _is_pil_image(obj):
+        mod_name = getattr(type(obj), "__module__", "") or ""
+        if not mod_name.startswith("PIL"):
+            return False
+        sz = getattr(obj, "size", None)
+        return (
+            callable(getattr(obj, "save", None))
+            and isinstance(sz, tuple)
+            and len(sz) == 2
+        )
+
+    def _detect_bytes_mime(raw_bytes):
+        if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if raw_bytes.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+            return "image/webp"
+        return None
+
+    def _is_safe_img_url(val):
+        if not isinstance(val, str):
+            return False
+        s = val.strip()
+        if s.startswith(("https://", "http://")):
+            return True
+        if s.startswith("data:image/"):
+            semi = s.find(";base64,")
+            if semi == -1:
+                return False
+            mime = s[5:semi].lower()
+            if mime == "image/jpg":
+                mime = "image/jpeg"
+            return mime in _ALLOWED_IMG_MIMES
+        return False
+
+    def _serialize_pil_image(img, label):
+        try:
+            w, h = int(img.size[0]), int(img.size[1])
+        except Exception:
+            return {"type": "image", "label": label, "value": None, "error": "Invalid image dimensions."}
+        if w <= 0 or h <= 0:
+            return {"type": "image", "label": label, "value": None, "error": "Image must have positive width and height."}
+        if w * h > _MAX_IMG_PIXELS:
+            return {"type": "image", "label": label, "value": None, "error": f"Image dimensions ({w}x{h}) exceed the maximum supported size."}
+
+        mode = str(getattr(img, "mode", "unknown"))[:20]
+        target = img
+        buf = io.BytesIO()
+        try:
+            if mode in ("CMYK", "YCbCr", "LAB", "HSV", "F", "I"):
+                target = img.convert("RGB")
+            target.save(buf, format="PNG")
+        except Exception:
+            # Retry once with RGBA/RGB conversion for uncommon Pillow modes
+            try:
+                conv_mode = "RGBA" if "A" in mode else "RGB"
+                target = img.convert(conv_mode)
+                buf = io.BytesIO()
+                target.save(buf, format="PNG")
+            except Exception as exc:
+                return {
+                    "type": "image",
+                    "label": label,
+                    "value": None,
+                    "error": f"Unsupported image mode or format ({mode}): {type(exc).__name__}.",
+                    "width": w,
+                    "height": h,
+                    "mode": mode,
+                }
+
+        raw_png = buf.getvalue()
+        if not raw_png:
+            return {"type": "image", "label": label, "value": None, "error": "Image serialization produced empty data."}
+        if len(raw_png) > _MAX_IMG_BYTES:
+            return {
+                "type": "image",
+                "label": label,
+                "value": None,
+                "error": f"Encoded image ({len(raw_png) // 1024} KB) exceeds the 4 MB limit. Resize the image and retry.",
+                "width": w,
+                "height": h,
+                "mode": mode,
+            }
+        encoded = base64.b64encode(raw_png).decode("ascii")
+        return {
+            "type": "image",
+            "label": label,
+            "value": f"data:image/png;base64,{encoded}",
+            "mimeType": "image/png",
+            "width": w,
+            "height": h,
+            "mode": mode,
+            "sizeBytes": len(raw_png),
+        }
+
     class Image(Component):
         component_type = "image"
         def process_output(self, result):
+            if result is None:
+                return {"type": "image", "label": self.label, "value": None, "error": "No image returned."}
+            if _is_pil_image(result):
+                return _serialize_pil_image(result, self.label)
             if isinstance(result, (bytes, bytearray)):
-                return {"type": "image", "label": self.label, "value": "data:image/png;base64," + base64.b64encode(result).decode("ascii")}
-            return {"type": "image", "label": self.label, "value": result if isinstance(result, dict) else str(result or "")}
+                raw = bytes(result)
+                mime = _detect_bytes_mime(raw)
+                if mime is None:
+                    return {"type": "image", "label": self.label, "value": None, "error": "Unsupported binary image format. Return a PIL Image or PNG/JPEG/GIF/WebP bytes."}
+                if len(raw) > _MAX_IMG_BYTES:
+                    return {"type": "image", "label": self.label, "value": None, "error": f"Encoded image ({len(raw) // 1024} KB) exceeds the 4 MB limit."}
+                out = {
+                    "type": "image",
+                    "label": self.label,
+                    "value": f"data:{mime};base64," + base64.b64encode(raw).decode("ascii"),
+                    "mimeType": mime,
+                    "sizeBytes": len(raw),
+                }
+                try:
+                    from PIL import Image as _PILImage
+                    with _PILImage.open(io.BytesIO(raw)) as _im:
+                        out["width"] = int(_im.size[0])
+                        out["height"] = int(_im.size[1])
+                        out["mode"] = str(_im.mode)[:20]
+                except Exception:
+                    pass
+                return out
+            if isinstance(result, dict):
+                candidate = result.get("dataUrl") or result.get("url") or result.get("value")
+                if _is_safe_img_url(candidate):
+                    out = {"type": "image", "label": self.label, "value": candidate.strip()}
+                    for k in ("mimeType", "width", "height", "mode", "sizeBytes"):
+                        if result.get(k) is not None:
+                            out[k] = result[k]
+                    return out
+                if result.get("error"):
+                    return {"type": "image", "label": self.label, "value": None, "error": str(result["error"])[:300]}
+                return {"type": "image", "label": self.label, "value": None, "error": "Invalid image dictionary payload."}
+            if isinstance(result, str):
+                s = result.strip()
+                if _is_safe_img_url(s):
+                    out = {"type": "image", "label": self.label, "value": s}
+                    if s.startswith("data:image/"):
+                        mime = s[5:s.find(";base64,")].lower()
+                        out["mimeType"] = "image/jpeg" if mime == "image/jpg" else mime
+                    return out
+                if s.startswith(("/tmp/", "/var/", "/home/", "/root/", "/app/", "/usr/", "/etc/", "/opt/")):
+                    return {"type": "image", "label": self.label, "value": None, "error": "Local filesystem paths cannot be rendered directly. Return a PIL Image object or image bytes."}
+                if s.startswith("<PIL."):
+                    return {"type": "image", "label": self.label, "value": None, "error": "Unable to serialize PIL Image object."}
+                return {"type": "image", "label": self.label, "value": None, "error": "Unsupported image output value. Return a PIL Image object, PNG/JPEG/GIF/WebP bytes, or an image URL."}
+            return {"type": "image", "label": self.label, "value": None, "error": f"Unsupported image output type: {type(result).__name__}."}
 
     class Audio(Component):
         component_type = "audio"
@@ -589,6 +749,91 @@ def _sanitize_interface_metadata(raw: Any, api_key: str) -> Optional[Dict[str, A
     }
 
 
+def _sanitize_image_output_item(item: Dict[str, Any], api_key: str) -> Dict[str, Any]:
+    """Validate image output payload and metadata before forwarding to clients."""
+    label = _scrub_secret(str(item.get("label") or "Image"), api_key)[:120]
+    raw_val = item.get("value")
+    meta_source: Dict[str, Any] = item
+    src: Optional[str] = None
+
+    if isinstance(raw_val, dict):
+        meta_source = {**item, **raw_val}
+        cand = raw_val.get("dataUrl") or raw_val.get("url") or raw_val.get("value")
+        if isinstance(cand, str):
+            src = cand.strip()
+    elif isinstance(raw_val, str):
+        src = raw_val.strip()
+
+    safe_src: Optional[str] = None
+    mime_from_url: Optional[str] = None
+    error_msg: Optional[str] = None
+
+    if isinstance(meta_source.get("error"), str) and meta_source["error"].strip():
+        error_msg = _scrub_secret(meta_source["error"].strip(), api_key)[:300]
+
+    if src:
+        m = SAFE_IMAGE_DATA_URL_RE.match(src)
+        if m:
+            if len(src) <= int(MAX_IMAGE_BYTES * 1.4) + 128:
+                safe_src = src
+                mime_from_url = m.group(1).lower()
+                if mime_from_url == "image/jpg":
+                    mime_from_url = "image/jpeg"
+            else:
+                error_msg = "Encoded image exceeds the 4 MB transfer limit."
+        elif src.startswith(("https://", "http://")):
+            safe_src = _scrub_secret(src, api_key)
+        elif INTERNAL_PATH_RE.match(src):
+            error_msg = "Local filesystem paths cannot be rendered directly. Return a PIL Image object or image bytes."
+        elif src.startswith("<PIL."):
+            error_msg = "Image could not be serialized from the Python PIL object."
+        elif not error_msg:
+            error_msg = "Unsupported image output format."
+
+    cleaned: Dict[str, Any] = {
+        "type": "image",
+        "label": label,
+        "value": safe_src,
+    }
+    raw_mime = meta_source.get("mimeType") or mime_from_url
+    if isinstance(raw_mime, str):
+        norm_mime = raw_mime.strip().lower()
+        if norm_mime == "image/jpg":
+            norm_mime = "image/jpeg"
+        if norm_mime in ALLOWED_IMAGE_MIME_TYPES:
+            cleaned["mimeType"] = norm_mime
+    for dim_key in ("width", "height", "sizeBytes"):
+        val = meta_source.get(dim_key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            cleaned[dim_key] = val
+    raw_mode = meta_source.get("mode")
+    if isinstance(raw_mode, str) and raw_mode.strip():
+        cleaned["mode"] = _scrub_secret(raw_mode.strip(), api_key)[:20]
+    if safe_src is None:
+        cleaned["error"] = error_msg or "No renderable image returned."
+    return cleaned
+
+
+def _sanitize_output_items(outputs: Any, api_key: str) -> List[Dict[str, Any]]:
+    if not isinstance(outputs, list):
+        return []
+    result: List[Dict[str, Any]] = []
+    for item in outputs[:32]:
+        if not isinstance(item, dict):
+            continue
+        item_type = str(item.get("type") or "").strip().lower()
+        if item_type == "image":
+            result.append(_sanitize_image_output_item(item, api_key))
+        else:
+            copied = dict(item)
+            if isinstance(copied.get("label"), str):
+                copied["label"] = _scrub_secret(copied["label"], api_key)[:120]
+            if isinstance(copied.get("error"), str):
+                copied["error"] = _scrub_secret(copied["error"], api_key)[:300]
+            result.append(copied)
+    return result
+
+
 def _extract_result_from_execution(execution: Any, api_key: str) -> Dict[str, Any]:
     """Parse E2B Execution object into ModelFlow's structured response format."""
     stdout_parts: List[str] = []
@@ -653,6 +898,8 @@ def _extract_result_from_execution(execution: Any, api_key: str) -> Dict[str, An
                 parsed["interface"] = sanitized_iface
             else:
                 parsed.pop("interface", None)
+        if "outputs" in parsed:
+            parsed["outputs"] = _sanitize_output_items(parsed.get("outputs"), api_key)
         if png_outputs:
             outputs = list(parsed.get("outputs") or [])
             outputs.extend(png_outputs)

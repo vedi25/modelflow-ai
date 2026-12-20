@@ -70,6 +70,154 @@ function isSafeMediaUrl(val: string): boolean {
   );
 }
 
+const SAFE_IMAGE_DATA_URL_RE = /^data:(image\/(?:png|jpeg|jpg|gif|webp));base64,[A-Za-z0-9+/=]+$/i;
+const INTERNAL_FS_PATH_RE = /^(?:\/(?:tmp|var|home|root|app|usr|etc|opt|proc|sys|mnt|data)\/|[A-Za-z]:\\)/;
+
+export interface ResolvedImageOutput {
+  src: string | null;
+  mimeType?: string;
+  width?: number;
+  height?: number;
+  mode?: string;
+  sizeBytes?: number;
+  error?: string;
+}
+
+export function isSafeImageUrl(val: string): boolean {
+  const s = val.trim();
+  if (s.startsWith('https://') || s.startsWith('http://')) return true;
+  return SAFE_IMAGE_DATA_URL_RE.test(s);
+}
+
+function formatImageBytes(bytes?: number): string | null {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return null;
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function resolveImageOutput(item: ExecutionOutputItem): ResolvedImageOutput {
+  const rawVal = item.value;
+  let metaSource: Record<string, unknown> = item as unknown as Record<string, unknown>;
+  let candidate: string | null = null;
+
+  if (rawVal && typeof rawVal === 'object' && !Array.isArray(rawVal)) {
+    const obj = rawVal as Record<string, unknown>;
+    metaSource = { ...metaSource, ...obj };
+    const nested = obj.dataUrl ?? obj.url ?? obj.value;
+    if (typeof nested === 'string') candidate = nested.trim();
+  } else if (typeof rawVal === 'string') {
+    candidate = rawVal.trim();
+  }
+
+  let src: string | null = null;
+  let mimeFromUrl: string | undefined;
+  let error = typeof metaSource.error === 'string' && metaSource.error.trim()
+    ? metaSource.error.trim()
+    : undefined;
+
+  if (candidate) {
+    const dataMatch = candidate.match(SAFE_IMAGE_DATA_URL_RE);
+    if (dataMatch) {
+      src = candidate;
+      const rawMime = dataMatch[1].toLowerCase();
+      mimeFromUrl = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+    } else if (candidate.startsWith('https://') || candidate.startsWith('http://')) {
+      src = candidate;
+    } else if (candidate.startsWith('<PIL.')) {
+      error =
+        'The backend returned an unserialized PIL Image object. Redeploy the latest backend/e2b_runner.py to Render to enable PNG serialization.';
+    } else if (INTERNAL_FS_PATH_RE.test(candidate)) {
+      error = 'Local filesystem image paths cannot be rendered directly. Return a PIL Image object or image bytes.';
+    } else if (!error) {
+      error = 'Unsupported image output format. Return a PIL Image object, PNG/JPEG/GIF/WebP bytes, or an image URL.';
+    }
+  }
+
+  const rawMime = typeof metaSource.mimeType === 'string' ? metaSource.mimeType.trim().toLowerCase() : mimeFromUrl;
+  const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+  const width =
+    typeof metaSource.width === 'number' && Number.isFinite(metaSource.width) && metaSource.width > 0
+      ? Math.round(metaSource.width)
+      : undefined;
+  const height =
+    typeof metaSource.height === 'number' && Number.isFinite(metaSource.height) && metaSource.height > 0
+      ? Math.round(metaSource.height)
+      : undefined;
+  const mode = typeof metaSource.mode === 'string' && metaSource.mode.trim() ? metaSource.mode.trim() : undefined;
+  const sizeBytes =
+    typeof metaSource.sizeBytes === 'number' && Number.isFinite(metaSource.sizeBytes) && metaSource.sizeBytes >= 0
+      ? Math.round(metaSource.sizeBytes)
+      : undefined;
+
+  return {
+    src,
+    mimeType,
+    width,
+    height,
+    mode,
+    sizeBytes,
+    error: src ? undefined : error || 'No renderable image returned.',
+  };
+}
+
+function ImageOutputView({ item }: { item: ExecutionOutputItem }) {
+  const resolved = resolveImageOutput(item);
+  const [loadFailed, setLoadFailed] = useState(false);
+
+  useEffect(() => {
+    setLoadFailed(false);
+  }, [resolved.src]);
+
+  if (!resolved.src || loadFailed) {
+    return (
+      <div
+        data-testid="image-output-error"
+        className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2"
+      >
+        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+        <span>
+          {loadFailed
+            ? 'Image data could not be decoded by the browser.'
+            : resolved.error || 'No renderable image returned.'}
+        </span>
+      </div>
+    );
+  }
+
+  const metaParts: string[] = [];
+  if (resolved.mimeType) metaParts.push(resolved.mimeType.replace('image/', '').toUpperCase());
+  if (resolved.width && resolved.height) metaParts.push(`${resolved.width} × ${resolved.height}`);
+  if (resolved.mode) metaParts.push(resolved.mode);
+  const formattedSize = formatImageBytes(resolved.sizeBytes);
+  if (formattedSize) metaParts.push(formattedSize);
+
+  return (
+    <div
+      data-testid="image-output-container"
+      className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-100 dark:bg-slate-900"
+    >
+      <div className="p-2 flex items-center justify-center">
+        <img
+          src={resolved.src}
+          alt={item.label || 'Image output'}
+          referrerPolicy="no-referrer"
+          onError={() => setLoadFailed(true)}
+          className="max-h-80 max-w-full rounded-md mx-auto object-contain"
+        />
+      </div>
+      {metaParts.length > 0 && (
+        <div
+          data-testid="image-output-metadata"
+          className="px-3 py-1.5 border-t border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-950/50 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums"
+        >
+          {metaParts.join(' · ')}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function OutputRenderer({ item }: { item: ExecutionOutputItem }) {
   if (item.type === 'text') {
     return (
@@ -221,16 +369,7 @@ function OutputRenderer({ item }: { item: ExecutionOutputItem }) {
   }
 
   if (item.type === 'image') {
-    const src = typeof item.value === 'string' && isSafeMediaUrl(item.value) ? item.value : '';
-    return src ? (
-      <div className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-100 dark:bg-slate-900 p-2">
-        <img src={src} alt={item.label} referrerPolicy="no-referrer" className="max-h-72 rounded-md mx-auto object-contain" />
-      </div>
-    ) : (
-      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 p-4 text-xs text-slate-500">
-        Image output: {String(item.value ?? 'No image returned')}
-      </div>
-    );
+    return <ImageOutputView item={item} />;
   }
 
   if (item.type === 'audio') {
