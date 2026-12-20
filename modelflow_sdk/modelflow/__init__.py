@@ -24,6 +24,7 @@ from .components import (
     Text,
     Textbox,
     UploadedAudio,
+    UploadedFile,
     UploadedImage,
 )
 from .inspector import inspect_function, match_inputs_to_signature
@@ -46,6 +47,7 @@ __all__ = [
     "ImageUpload",
     "AudioUpload",
     "UploadedAudio",
+    "UploadedFile",
     "UploadedImage",
     "DatePicker",
     # Outputs

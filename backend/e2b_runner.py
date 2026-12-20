@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import io
 import json
 import os
 import re
@@ -25,12 +26,13 @@ import time
 import types
 from typing import Any, Dict, List, Optional, Sequence
 
-RUNNER_VERSION = "2.6.0"
+RUNNER_VERSION = "2.7.0"
 INTERFACE_METADATA_SUPPORTED = True
 IMAGE_SERIALIZATION_SUPPORTED = True
 AUDIO_SERIALIZATION_SUPPORTED = True
 AUDIO_UPLOAD_BYTES_SUPPORTED = True
 IMAGE_UPLOAD_BYTES_SUPPORTED = True
+FILE_UPLOAD_BYTES_SUPPORTED = True
 
 ALLOWED_PACKAGES = {
     "numpy",
@@ -102,6 +104,24 @@ AUDIO_EXT_BY_MIME = {
     "audio/flac": ".flac",
 }
 MP4_AUDIO_BRANDS = (b"M4A ", b"M4B ", b"M4P ", b"mp41", b"mp42", b"isom", b"iso2", b"dash")
+MAX_FILE_UPLOAD_BYTES = 8 * 1024 * 1024
+MAX_ZIP_ENTRIES = 5000
+MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
+FILE_MIME_BY_EXT = {
+    ".txt": "text/plain",
+    ".csv": "text/csv",
+    ".json": "application/json",
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".zip": "application/zip",
+}
+OOXML_REQUIRED_PREFIX = {
+    ".docx": "word/",
+    ".xlsx": "xl/",
+    ".pptx": "ppt/",
+}
 ALLOWED_INPUT_TYPES = {
     "textbox",
     "number",
@@ -297,6 +317,60 @@ def _build_modelflow_module():
             if isinstance(raw, str): return raw.strip().lower() in ("true", "1", "yes", "on")
             return bool(raw)
 
+    class UploadedFile(dict):
+        """Uploaded file object supporting metadata dict access, binary reads, and file-like APIs (zipfile, python-docx)."""
+        def __init__(self, name, size, mime_type, raw_bytes, path=None, extension=None):
+            ext = extension if extension is not None else (("." + name.rsplit(".", 1)[-1].lower()) if "." in name else "")
+            super().__init__(
+                name=name,
+                size=size,
+                type=mime_type,
+                mime_type=mime_type,
+            )
+            self.name = name
+            self.size = size
+            self.type = mime_type
+            self.mime_type = mime_type
+            self.extension = ext
+            self.path = path
+            self.closed = False
+            self._raw_bytes = raw_bytes
+            self._stream = io.BytesIO(raw_bytes)
+        def readable(self):
+            return True
+        def seekable(self):
+            return True
+        def writable(self):
+            return False
+        def flush(self):
+            return None
+        def read(self, size=-1):
+            return self._stream.read(size)
+        def seek(self, offset, whence=0):
+            return self._stream.seek(offset, whence)
+        def tell(self):
+            return self._stream.tell()
+        def read_bytes(self):
+            return self._raw_bytes
+        def getvalue(self):
+            return self._raw_bytes
+        def to_bytes(self):
+            return self._raw_bytes
+        @property
+        def bytes(self):
+            return self._raw_bytes
+        @property
+        def data(self):
+            return self._raw_bytes
+        def open(self):
+            return io.BytesIO(self._raw_bytes)
+        def to_file_obj(self):
+            return io.BytesIO(self._raw_bytes)
+        def __bytes__(self):
+            return self._raw_bytes
+        def __repr__(self):
+            return f"UploadedFile(name={self.name!r}, size={self.size}, mime_type={self.mime_type!r})"
+
     class FileUpload(Component):
         component_type = "file_upload"
         def __init__(self, label="Upload File", file_types=None, info=None, **kw):
@@ -307,6 +381,53 @@ def _build_modelflow_module():
             if self.file_types:
                 spec["fileTypes"] = self.file_types
             return spec
+        def _check_allowed_ext(self, name):
+            if not self.file_types:
+                return
+            ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+            allowed = {ft.strip().lower() for ft in self.file_types if isinstance(ft, str) and ft.strip()}
+            allowed_exts = {ft if ft.startswith(".") else "." + ft for ft in allowed if "/" not in ft}
+            if allowed_exts and ext not in allowed_exts:
+                raise ValueError(f"{self.label}: unsupported file extension {ext or '(none)'}. Allowed: {sorted(allowed_exts)}")
+        def validate(self, raw):
+            if raw is None:
+                return None
+            if isinstance(raw, UploadedFile):
+                self._check_allowed_ext(raw.name)
+                return raw
+            if isinstance(raw, (bytes, bytearray, memoryview)):
+                raw_bytes = raw.tobytes() if isinstance(raw, memoryview) else bytes(raw)
+                raise ValueError(f"{self.label}: raw bytes require a filename/extension. Pass a dict with name and dataBase64.")
+            if isinstance(raw, dict):
+                safe_name = _clean_upload_name(raw.get("name"), default="uploaded_file")
+                self._check_allowed_ext(safe_name)
+                sandbox_path = raw.get("sandboxPath")
+                if (
+                    isinstance(sandbox_path, str)
+                    and sandbox_path.startswith("/tmp/mf_file_in_")
+                    and ".." not in sandbox_path.split("/")
+                ):
+                    import os as _os
+                    _norm_sp = _os.path.normpath(sandbox_path)
+                    if not _norm_sp.startswith("/tmp/mf_file_in_") or not _os.path.isfile(_norm_sp) or _os.path.islink(_norm_sp):
+                        raise ValueError(f"{self.label}: uploaded file is missing.")
+                    with open(_norm_sp, "rb") as _f:
+                        raw_bytes = _f.read(_MAX_FILE_UPLOAD_BYTES + 1)
+                    return _build_uploaded_file(raw_bytes, safe_name, _norm_sp)
+                b64_val = raw.get("dataBase64") or raw.get("dataUrl")
+                if isinstance(b64_val, str) and b64_val.strip():
+                    s = b64_val.strip()
+                    if s.startswith("data:") and ";base64," in s:
+                        s = s.split(";base64,", 1)[1]
+                    if len(s) > int(_MAX_FILE_UPLOAD_BYTES * 1.4) + 128:
+                        raise ValueError(f"{self.label}: file exceeds the 8 MB upload limit.")
+                    try:
+                        raw_bytes = base64.b64decode(s, validate=True)
+                    except Exception:
+                        raise ValueError(f"{self.label}: invalid base64 file payload.")
+                    return _build_uploaded_file(raw_bytes, safe_name, None)
+                raise ValueError(f"{self.label}: uploaded file content is missing. Please re-upload the file.")
+            raise ValueError(f"{self.label}: unsupported file upload input type ({type(raw).__name__}).")
     class UploadedAudio(dict):
         """Uploaded audio file object with both metadata dict access and binary reading APIs."""
         def __init__(self, name, size, mime_type, raw_bytes, path=None):
@@ -1028,10 +1149,96 @@ def _build_modelflow_module():
             path=final_path,
         )
 
-    for cls in (Component, Textbox, Number, Slider, Dropdown, Radio, Checkbox, FileUpload, ImageUpload, UploadedImage, AudioUpload, UploadedAudio, DatePicker, Text, Image, Audio, JSON, DataFrame, Label, Plot, Interface):
+    _MAX_FILE_UPLOAD_BYTES = 8 * 1024 * 1024
+    _FILE_MIME_BY_EXT = {
+        ".txt": "text/plain",
+        ".csv": "text/csv",
+        ".json": "application/json",
+        ".pdf": "application/pdf",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".zip": "application/zip",
+    }
+    _OOXML_PREFIX = {".docx": "word/", ".xlsx": "xl/", ".pptx": "ppt/"}
+
+    def _validate_uploaded_file_content(raw_bytes, safe_name):
+        if not raw_bytes:
+            raise ValueError("Uploaded file is empty.")
+        if len(raw_bytes) > _MAX_FILE_UPLOAD_BYTES:
+            raise ValueError(f"File ({len(raw_bytes) // 1024} KB) exceeds the 8 MB upload limit.")
+        ext = ("." + safe_name.rsplit(".", 1)[-1].lower()) if "." in safe_name else ""
+        if ext not in _FILE_MIME_BY_EXT:
+            raise ValueError(
+                f"Unsupported file type '{ext or '(none)'}'. Supported: TXT, CSV, JSON, PDF, DOCX, XLSX, PPTX, and ZIP."
+            )
+        if ext in (".txt", ".csv", ".json"):
+            if b"\x00" in raw_bytes:
+                raise ValueError(f"Invalid {ext.upper()[1:]} file: binary content is not allowed.")
+            try:
+                text_val = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                raise ValueError(f"Invalid {ext.upper()[1:]} file: content must be valid UTF-8 text.")
+            if ext == ".json":
+                try:
+                    json.loads(text_val)
+                except Exception:
+                    raise ValueError("Invalid JSON file: content could not be parsed as JSON.")
+            return _FILE_MIME_BY_EXT[ext], ext
+        if ext == ".pdf":
+            if not raw_bytes.startswith(b"%PDF-"):
+                raise ValueError("Invalid PDF file: missing %PDF- header signature.")
+            return _FILE_MIME_BY_EXT[ext], ext
+        if ext in (".zip", ".docx", ".xlsx", ".pptx"):
+            if not raw_bytes.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+                raise ValueError(f"Invalid {ext.upper()[1:]} file: missing ZIP archive signature.")
+            import zipfile as _zipfile
+            try:
+                with _zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as _zf:
+                    infos = _zf.infolist()
+                    if len(infos) > 5000:
+                        raise ValueError("Archive exceeds the maximum allowed entry count (5,000).")
+                    total_uncomp = sum(max(0, int(zi.file_size)) for zi in infos)
+                    if total_uncomp > 100 * 1024 * 1024:
+                        raise ValueError("Archive uncompressed size exceeds the 100 MB safety limit.")
+                    names = set(_zf.namelist())
+            except ValueError:
+                raise
+            except Exception:
+                raise ValueError(f"Invalid {ext.upper()[1:]} file: archive is corrupt or unreadable.")
+            if ext in _OOXML_PREFIX:
+                req_prefix = _OOXML_PREFIX[ext]
+                if "[Content_Types].xml" not in names or not any(nm.startswith(req_prefix) for nm in names):
+                    raise ValueError(f"Invalid {ext.upper()[1:]} file: missing required Office Open XML structure.")
+            return _FILE_MIME_BY_EXT[ext], ext
+        raise ValueError("Unsupported file type.")
+
+    _temp_file_dirs = []
+    def _build_uploaded_file(raw_bytes, safe_name, existing_path):
+        detected_mime, ext = _validate_uploaded_file_content(raw_bytes, safe_name)
+        final_path = existing_path
+        if final_path is None:
+            import os as _os, tempfile as _tf
+            _td = _tf.mkdtemp(prefix="mf_file_in_")
+            _temp_file_dirs.append(_td)
+            final_path = _os.path.join(_td, "input" + ext)
+            _fd = _os.open(final_path, _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC, 0o600)
+            with _os.fdopen(_fd, "wb") as _tmp_f:
+                _tmp_f.write(raw_bytes)
+        return UploadedFile(
+            name=safe_name,
+            size=len(raw_bytes),
+            mime_type=detected_mime,
+            raw_bytes=raw_bytes,
+            path=final_path,
+            extension=ext,
+        )
+
+    for cls in (Component, Textbox, Number, Slider, Dropdown, Radio, Checkbox, FileUpload, UploadedFile, ImageUpload, UploadedImage, AudioUpload, UploadedAudio, DatePicker, Text, Image, Audio, JSON, DataFrame, Label, Plot, Interface):
         setattr(mod, cls.__name__, cls)
     mod._temp_audio_dirs = _temp_audio_dirs
     mod._temp_image_dirs = _temp_image_dirs
+    mod._temp_file_dirs = _temp_file_dirs
     return mod
 
 _mf = _build_modelflow_module()
@@ -1144,19 +1351,18 @@ except Exception as _exc:
 
 finally:
     import os as _os, shutil as _shutil
+    _SAFE_PREFIXES = ("/tmp/mf_audio_in_", "/tmp/mf_image_in_", "/tmp/mf_file_in_")
     for _item in _raw_inputs:
         if isinstance(_item, dict):
             _sp = _item.get("sandboxPath")
-            if isinstance(_sp, str) and (_sp.startswith("/tmp/mf_audio_in_") or _sp.startswith("/tmp/mf_image_in_")) and ".." not in _sp.split("/"):
+            if isinstance(_sp, str) and _sp.startswith(_SAFE_PREFIXES) and ".." not in _sp.split("/"):
                 _td_parent = _os.path.normpath(_os.path.dirname(_sp))
-                if _td_parent.startswith("/tmp/mf_audio_in_") or _td_parent.startswith("/tmp/mf_image_in_"):
+                if _td_parent.startswith(_SAFE_PREFIXES):
                     _shutil.rmtree(_td_parent, ignore_errors=True)
-    for _td in getattr(_mf, "_temp_audio_dirs", []):
-        if isinstance(_td, str) and _td.startswith("/tmp/mf_audio_in_") and ".." not in _td.split("/"):
-            _shutil.rmtree(_os.path.normpath(_td), ignore_errors=True)
-    for _td in getattr(_mf, "_temp_image_dirs", []):
-        if isinstance(_td, str) and _td.startswith("/tmp/mf_image_in_") and ".." not in _td.split("/"):
-            _shutil.rmtree(_os.path.normpath(_td), ignore_errors=True)
+    for _attr, _pref in (("_temp_audio_dirs", "/tmp/mf_audio_in_"), ("_temp_image_dirs", "/tmp/mf_image_in_"), ("_temp_file_dirs", "/tmp/mf_file_in_")):
+        for _td in getattr(_mf, _attr, []):
+            if isinstance(_td, str) and _td.startswith(_pref) and ".." not in _td.split("/"):
+                _shutil.rmtree(_os.path.normpath(_td), ignore_errors=True)
 
 print(_marker + json.dumps(_to_json_safe(_res), default=str, allow_nan=False))
 '''
@@ -1243,7 +1449,8 @@ def validate_and_stage_audio_inputs(
             or (
                 "dataBase64" in item
                 and item.get("_mfImageUpload") is not True
-                and spec_type != "image_upload"
+                and item.get("_mfFileUpload") is not True
+                and spec_type not in ("image_upload", "file_upload")
             )
             or (isinstance(item.get("dataUrl"), str) and item["dataUrl"].strip().lower().startswith("data:audio/"))
         )
@@ -1402,7 +1609,12 @@ def validate_and_stage_image_inputs(
         is_image_slot = spec_type == "image_upload"
         has_image_marker = isinstance(item, dict) and (
             item.get("_mfImageUpload") is True
-            or (isinstance(item.get("dataUrl"), str) and item["dataUrl"].strip().lower().startswith("data:image/"))
+            or (
+                spec_type != "file_upload"
+                and item.get("_mfFileUpload") is not True
+                and isinstance(item.get("dataUrl"), str)
+                and item["dataUrl"].strip().lower().startswith("data:image/")
+            )
         )
         if not (is_image_slot or has_image_marker):
             sanitized.append(item)
@@ -1483,6 +1695,155 @@ def validate_and_stage_image_inputs(
             meta_item["width"] = width
             meta_item["height"] = height
         sanitized.append(meta_item)
+
+    return sanitized, staged_files
+
+
+def detect_and_validate_file_content(raw_bytes: bytes, safe_name: str) -> tuple[str, str]:
+    """Validate uploaded file bytes against its extension without trusting client MIME metadata."""
+    import zipfile
+
+    if not raw_bytes:
+        raise ValueError("Uploaded file is empty.")
+    if len(raw_bytes) > MAX_FILE_UPLOAD_BYTES:
+        raise ValueError(f"File ({len(raw_bytes) // 1024} KB) exceeds the 8 MB upload limit.")
+
+    ext = ("." + safe_name.rsplit(".", 1)[-1].lower()) if "." in safe_name else ""
+    if ext not in FILE_MIME_BY_EXT:
+        raise ValueError(
+            f"Unsupported file type '{ext or '(none)'}'. Supported: TXT, CSV, JSON, PDF, DOCX, XLSX, PPTX, and ZIP."
+        )
+
+    if ext in (".txt", ".csv", ".json"):
+        if b"\x00" in raw_bytes:
+            raise ValueError(f"Invalid {ext.upper()[1:]} file: binary content is not allowed.")
+        try:
+            text_val = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Invalid {ext.upper()[1:]} file: content must be valid UTF-8 text.") from exc
+        if ext == ".json":
+            try:
+                json.loads(text_val)
+            except Exception as exc:
+                raise ValueError("Invalid JSON file: content could not be parsed as JSON.") from exc
+        return FILE_MIME_BY_EXT[ext], ext
+
+    if ext == ".pdf":
+        if not raw_bytes.startswith(b"%PDF-"):
+            raise ValueError("Invalid PDF file: missing %PDF- header signature.")
+        return FILE_MIME_BY_EXT[ext], ext
+
+    if ext in (".zip", ".docx", ".xlsx", ".pptx"):
+        if not raw_bytes.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+            raise ValueError(f"Invalid {ext.upper()[1:]} file: missing ZIP archive signature.")
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+                infos = zf.infolist()
+                if len(infos) > MAX_ZIP_ENTRIES:
+                    raise ValueError(f"Archive exceeds the maximum allowed entry count ({MAX_ZIP_ENTRIES}).")
+                total_uncomp = sum(max(0, int(zi.file_size)) for zi in infos)
+                if total_uncomp > MAX_ZIP_UNCOMPRESSED_BYTES:
+                    raise ValueError("Archive uncompressed size exceeds the 100 MB safety limit.")
+                names = set(zf.namelist())
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"Invalid {ext.upper()[1:]} file: archive is corrupt or unreadable.") from exc
+        if ext in OOXML_REQUIRED_PREFIX:
+            req_prefix = OOXML_REQUIRED_PREFIX[ext]
+            if "[Content_Types].xml" not in names or not any(nm.startswith(req_prefix) for nm in names):
+                raise ValueError(f"Invalid {ext.upper()[1:]} file: missing required Office Open XML structure.")
+        return FILE_MIME_BY_EXT[ext], ext
+
+    raise ValueError("Unsupported file type.")
+
+
+def validate_and_stage_file_inputs(
+    inputs: Sequence[Any],
+    input_specs: Optional[Sequence[Dict[str, Any]]] = None,
+) -> tuple[List[Any], List[Dict[str, Any]]]:
+    """Validate uploaded file bytes server-side without trusting client metadata."""
+    import uuid
+
+    specs = list(input_specs or [])
+    sanitized: List[Any] = []
+    staged_files: List[Dict[str, Any]] = []
+    request_tag = uuid.uuid4().hex[:12]
+
+    for idx, item in enumerate(inputs):
+        spec_type = ""
+        if idx < len(specs) and isinstance(specs[idx], dict):
+            spec_type = str(specs[idx].get("type") or "").strip().lower()
+        is_file_slot = spec_type == "file_upload"
+        has_file_marker = isinstance(item, dict) and item.get("_mfFileUpload") is True
+        if not (is_file_slot or has_file_marker):
+            sanitized.append(item)
+            continue
+
+        if item is None:
+            sanitized.append(None)
+            continue
+        if not isinstance(item, dict):
+            raise ValueError(f"Input {idx + 1}: invalid file upload payload.")
+
+        b64_raw = item.get("dataBase64")
+        if not isinstance(b64_raw, str) or not b64_raw.strip():
+            data_url = item.get("dataUrl")
+            if isinstance(data_url, str) and ";base64," in data_url:
+                b64_raw = data_url.split(";base64,", 1)[1]
+            else:
+                raise ValueError(f"Input {idx + 1}: uploaded file content is missing. Please re-upload the file.")
+
+        b64_clean = b64_raw.strip()
+        if len(b64_clean) > int(MAX_FILE_UPLOAD_BYTES * 1.4) + 128:
+            raise ValueError(f"Input {idx + 1}: file exceeds the 8 MB upload limit.")
+        try:
+            raw_bytes = base64.b64decode(b64_clean, validate=True)
+        except Exception as exc:
+            raise ValueError(f"Input {idx + 1}: invalid base64 file data.") from exc
+
+        safe_name = _sanitize_upload_filename(item.get("name"))
+        if safe_name == "uploaded_audio":
+            safe_name = "uploaded_file"
+
+        # Enforce component-declared fileTypes filter when present
+        if idx < len(specs) and isinstance(specs[idx], dict) and specs[idx].get("fileTypes"):
+            allowed_raw = [str(ft).strip().lower() for ft in specs[idx]["fileTypes"] if str(ft).strip()]
+            allowed_exts = {ft if ft.startswith(".") else "." + ft for ft in allowed_raw if "/" not in ft}
+            cand_ext = ("." + safe_name.rsplit(".", 1)[-1].lower()) if "." in safe_name else ""
+            if allowed_exts and cand_ext not in allowed_exts:
+                raise ValueError(
+                    f"Input {idx + 1}: file extension '{cand_ext or '(none)'}' is not allowed. Allowed: {', '.join(sorted(allowed_exts))}."
+                )
+
+        try:
+            detected_mime, ext = detect_and_validate_file_content(raw_bytes, safe_name)
+        except ValueError as exc:
+            raise ValueError(f"Input {idx + 1}: {exc}") from exc
+
+        sandbox_path = f"/tmp/mf_file_in_{request_tag}/input_{idx}{ext}"
+        staged_files.append(
+            {
+                "index": idx,
+                "sandboxPath": sandbox_path,
+                "rawBytes": raw_bytes,
+                "name": safe_name,
+                "mimeType": detected_mime,
+                "extension": ext,
+                "size": len(raw_bytes),
+            }
+        )
+        sanitized.append(
+            {
+                "_mfFileUpload": True,
+                "name": safe_name,
+                "size": len(raw_bytes),
+                "type": detected_mime,
+                "mimeType": detected_mime,
+                "extension": ext,
+                "sandboxPath": sandbox_path,
+            }
+        )
 
     return sanitized, staged_files
 
@@ -1857,6 +2218,7 @@ def execute_in_e2b(
     try:
         sanitized_inputs, staged_audio = validate_and_stage_audio_inputs(inputs, input_specs)
         sanitized_inputs, staged_images = validate_and_stage_image_inputs(sanitized_inputs, input_specs)
+        sanitized_inputs, staged_files = validate_and_stage_file_inputs(sanitized_inputs, input_specs)
     except ValueError as exc:
         return {
             "ok": False,
@@ -1898,11 +2260,13 @@ def execute_in_e2b(
             },
         )
 
-        # Transfer verified uploaded audio and image files directly into the ephemeral sandbox (never logged)
+        # Transfer verified uploaded audio, image, and document files directly into the ephemeral sandbox (never logged)
         for af in staged_audio:
             sandbox.files.write(af["sandboxPath"], af["rawBytes"])
         for imf in staged_images:
             sandbox.files.write(imf["sandboxPath"], imf["rawBytes"])
+        for ff in staged_files:
+            sandbox.files.write(ff["sandboxPath"], ff["rawBytes"])
 
         # Check package availability inside E2B and install only missing allowlisted packages
         if safe_packages:

@@ -213,6 +213,7 @@ export interface ServerHealthInfo {
   audioSerializationSupported?: boolean;
   audioUploadBytesSupported?: boolean;
   imageUploadBytesSupported?: boolean;
+  fileUploadBytesSupported?: boolean;
   allowedPackages?: string[];
   authConfigured?: boolean;
   pickleEnabled?: boolean;

@@ -731,6 +731,7 @@ async function fetchRemoteHealth(): Promise<Record<string, unknown> | null> {
       audioSerializationSupported: json.audioSerializationSupported === true,
       audioUploadBytesSupported: json.audioUploadBytesSupported === true,
       imageUploadBytesSupported: json.imageUploadBytesSupported === true,
+      fileUploadBytesSupported: json.fileUploadBytesSupported === true,
       allowedPackages: Array.isArray(json.allowedPackages) ? json.allowedPackages : [],
       pythonVersion: typeof json.pythonVersion === 'string' ? json.pythonVersion : null,
       packages: json.packages && typeof json.packages === 'object' ? json.packages : {},
@@ -812,7 +813,12 @@ function validateAndSanitizeAudioInputs(
       (itemObj._mfAudioUpload === true ||
         ('dataBase64' in itemObj &&
           itemObj._mfImageUpload !== true &&
-          !(specObj && String(specObj.type || '').toLowerCase() === 'image_upload')) ||
+          itemObj._mfFileUpload !== true &&
+          !(
+            specObj &&
+            (String(specObj.type || '').toLowerCase() === 'image_upload' ||
+              String(specObj.type || '').toLowerCase() === 'file_upload')
+          )) ||
         (typeof itemObj.dataUrl === 'string' && itemObj.dataUrl.trim().toLowerCase().startsWith('data:audio/')));
 
     if (!isAudioSlot && !hasAudioMarker) {
@@ -976,7 +982,10 @@ function validateAndSanitizeImageInputs(
     const hasImageMarker =
       itemObj !== null &&
       (itemObj._mfImageUpload === true ||
-        (typeof itemObj.dataUrl === 'string' && itemObj.dataUrl.trim().toLowerCase().startsWith('data:image/')));
+        (itemObj._mfFileUpload !== true &&
+          !(specObj && String(specObj.type || '').toLowerCase() === 'file_upload') &&
+          typeof itemObj.dataUrl === 'string' &&
+          itemObj.dataUrl.trim().toLowerCase().startsWith('data:image/')));
 
     if (!isImageSlot && !hasImageMarker) {
       next.push(item);
@@ -1053,6 +1062,174 @@ function validateAndSanitizeImageInputs(
   return { ok: true, inputs: next };
 }
 
+const MAX_FILE_UPLOAD_BYTES = 8 * 1024 * 1024;
+const FILE_UPLOAD_MIME_BY_EXT: Record<string, string> = {
+  '.txt': 'text/plain',
+  '.csv': 'text/csv',
+  '.json': 'application/json',
+  '.pdf': 'application/pdf',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.zip': 'application/zip',
+};
+const OOXML_REQUIRED_PREFIX: Record<string, string> = {
+  '.docx': 'word/',
+  '.xlsx': 'xl/',
+  '.pptx': 'ppt/',
+};
+
+function detectAndValidateUploadedFile(
+  buf: Buffer,
+  safeName: string
+): { ok: true; mimeType: string; extension: string } | { ok: false; error: string } {
+  const dot = safeName.lastIndexOf('.');
+  const ext = dot >= 0 ? safeName.slice(dot).toLowerCase() : '';
+  const mimeType = FILE_UPLOAD_MIME_BY_EXT[ext];
+  if (!mimeType) {
+    return {
+      ok: false,
+      error: `unsupported file type '${ext || '(none)'}'. Supported: TXT, CSV, JSON, PDF, DOCX, XLSX, PPTX, and ZIP.`,
+    };
+  }
+  if (ext === '.txt' || ext === '.csv' || ext === '.json') {
+    if (buf.includes(0x00)) {
+      return { ok: false, error: `invalid ${ext.slice(1).toUpperCase()} file: binary content is not allowed.` };
+    }
+    let textVal: string;
+    try {
+      textVal = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+      if (textVal.startsWith('\uFEFF')) textVal = textVal.slice(1);
+    } catch {
+      return { ok: false, error: `invalid ${ext.slice(1).toUpperCase()} file: content must be valid UTF-8 text.` };
+    }
+    if (ext === '.json') {
+      try {
+        JSON.parse(textVal);
+      } catch {
+        return { ok: false, error: 'invalid JSON file: content could not be parsed as JSON.' };
+      }
+    }
+    return { ok: true, mimeType, extension: ext };
+  }
+  if (ext === '.pdf') {
+    if (buf.length < 5 || buf.subarray(0, 5).toString('ascii') !== '%PDF-') {
+      return { ok: false, error: 'invalid PDF file: missing %PDF- header signature.' };
+    }
+    return { ok: true, mimeType, extension: ext };
+  }
+  const hasZipSig =
+    buf.length >= 4 &&
+    buf[0] === 0x50 &&
+    buf[1] === 0x4b &&
+    ((buf[2] === 0x03 && buf[3] === 0x04) ||
+      (buf[2] === 0x05 && buf[3] === 0x06) ||
+      (buf[2] === 0x07 && buf[3] === 0x08));
+  if (!hasZipSig) {
+    return { ok: false, error: `invalid ${ext.slice(1).toUpperCase()} file: missing ZIP archive signature.` };
+  }
+  const reqPrefix = OOXML_REQUIRED_PREFIX[ext];
+  if (reqPrefix) {
+    const hasContentTypes = buf.includes(Buffer.from('[Content_Types].xml', 'ascii'));
+    const hasOfficeDir = buf.includes(Buffer.from(reqPrefix, 'ascii'));
+    if (!hasContentTypes || !hasOfficeDir) {
+      return {
+        ok: false,
+        error: `invalid ${ext.slice(1).toUpperCase()} file: missing required Office Open XML structure.`,
+      };
+    }
+  }
+  return { ok: true, mimeType, extension: ext };
+}
+
+function validateAndSanitizeFileInputs(
+  inputs: unknown[],
+  inputSpecs?: unknown[]
+): { ok: true; inputs: unknown[] } | { ok: false; error: string } {
+  const specs = Array.isArray(inputSpecs) ? inputSpecs : [];
+  const next: unknown[] = [];
+
+  for (let i = 0; i < inputs.length; i += 1) {
+    const item = inputs[i];
+    const specObj = specs[i] && typeof specs[i] === 'object' ? (specs[i] as Record<string, unknown>) : null;
+    const isFileSlot = specObj && String(specObj.type || '').toLowerCase() === 'file_upload';
+    const itemObj = item && typeof item === 'object' && !Array.isArray(item) ? (item as Record<string, unknown>) : null;
+    const hasFileMarker = itemObj !== null && itemObj._mfFileUpload === true;
+
+    if (!isFileSlot && !hasFileMarker) {
+      next.push(item);
+      continue;
+    }
+
+    if (item === null || item === undefined) {
+      next.push(null);
+      continue;
+    }
+    if (!itemObj) {
+      return { ok: false, error: `Input ${i + 1}: invalid file upload payload.` };
+    }
+
+    let b64 = typeof itemObj.dataBase64 === 'string' ? itemObj.dataBase64.trim() : '';
+    if (!b64 && typeof itemObj.dataUrl === 'string' && itemObj.dataUrl.includes(';base64,')) {
+      b64 = itemObj.dataUrl.split(';base64,')[1].trim();
+    }
+    if (!b64) {
+      return { ok: false, error: `Input ${i + 1}: uploaded file content is missing. Please re-upload the file.` };
+    }
+    if (b64.length > Math.floor(MAX_FILE_UPLOAD_BYTES * 1.4) + 128) {
+      return { ok: false, error: `Input ${i + 1}: file exceeds the 8 MB upload limit.` };
+    }
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64) || b64.length % 4 !== 0) {
+      return { ok: false, error: `Input ${i + 1}: invalid base64 file payload.` };
+    }
+
+    const decoded = Buffer.from(b64, 'base64');
+    if (decoded.length === 0) {
+      return { ok: false, error: `Input ${i + 1}: uploaded file is empty.` };
+    }
+    if (decoded.length > MAX_FILE_UPLOAD_BYTES) {
+      return { ok: false, error: `Input ${i + 1}: file exceeds the 8 MB upload limit.` };
+    }
+
+    const rawName = sanitizeUploadFilename(itemObj.name);
+    const safeName = rawName === 'uploaded_audio' ? 'uploaded_file' : rawName;
+
+    if (specObj && Array.isArray(specObj.fileTypes) && specObj.fileTypes.length > 0) {
+      const allowedExts = new Set(
+        specObj.fileTypes
+          .map((ft) => String(ft || '').trim().toLowerCase())
+          .filter((ft) => ft && !ft.includes('/'))
+          .map((ft) => (ft.startsWith('.') ? ft : `.${ft}`))
+      );
+      const dot = safeName.lastIndexOf('.');
+      const candExt = dot >= 0 ? safeName.slice(dot).toLowerCase() : '';
+      if (allowedExts.size > 0 && !allowedExts.has(candExt)) {
+        return {
+          ok: false,
+          error: `Input ${i + 1}: file extension '${candExt || '(none)'}' is not allowed. Allowed: ${[...allowedExts].sort().join(', ')}.`,
+        };
+      }
+    }
+
+    const check = detectAndValidateUploadedFile(decoded, safeName);
+    if (!check.ok) {
+      return { ok: false, error: `Input ${i + 1}: ${check.error}` };
+    }
+
+    next.push({
+      _mfFileUpload: true,
+      name: safeName,
+      size: decoded.length,
+      type: check.mimeType,
+      mimeType: check.mimeType,
+      extension: check.extension,
+      dataBase64: b64,
+    });
+  }
+
+  return { ok: true, inputs: next };
+}
+
 async function executeViaEngine(payload: {
   code: string;
   inputs: unknown[];
@@ -1107,13 +1284,26 @@ async function executeViaEngine(payload: {
     };
   }
 
+  const fileCheck = validateAndSanitizeFileInputs(imageCheck.inputs, payload.inputSpecs);
+  if (!fileCheck.ok) {
+    return {
+      status: 400,
+      data: {
+        ok: false,
+        engine: 'e2b',
+        errorType: 'ValidationError',
+        error: fileCheck.error,
+      },
+    };
+  }
+
   // All Python execution is delegated to E2B sandboxes via the Render FastAPI gateway.
   // No local subprocess fallback and no local /tmp model paths are ever sent.
   return fetchExternalFastApi(
     '/api/execute',
     {
       code: payload.code,
-      inputs: imageCheck.inputs,
+      inputs: fileCheck.inputs,
       inputSpecs: payload.inputSpecs,
       outputSpecs: payload.outputSpecs,
       packages: payload.isPublicDemo ? [] : payload.packages || [],
@@ -1254,6 +1444,7 @@ app.get('/api/health', async (_req, res) => {
       audioSerializationSupported: reachable && remote?.audioSerializationSupported === true,
       audioUploadBytesSupported: reachable && remote?.audioUploadBytesSupported === true,
       imageUploadBytesSupported: reachable && remote?.imageUploadBytesSupported === true,
+      fileUploadBytesSupported: reachable && remote?.fileUploadBytesSupported === true,
       allowedPackages: reachable ? (remote?.allowedPackages as string[]) || [] : [],
       pythonVersion: reachable ? (remote?.pythonVersion as string | null) : null,
       cloudflaredInstalled: cachedCloudflared,

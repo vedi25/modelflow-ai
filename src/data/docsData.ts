@@ -129,6 +129,37 @@ app = mf.Interface(
 app.launch()`,
   },
   {
+    id: 'file-upload',
+    title: 'Reading Uploaded Files (mf.FileUpload)',
+    summary: 'Access actual uploaded file bytes, ZIP/DOCX contents, and server-verified metadata inside Python.',
+    paragraphs: [
+      'When a user uploads a file via mf.FileUpload, ModelFlow validates the file extension, content signature/structure (UTF-8, JSON, %PDF-, ZIP/OOXML), and size (max 8 MB to fit the 12 MB JSON request limit) on the server, stages the bytes securely into ephemeral E2B storage via sandbox.files.write(), and removes the temp file after execution.',
+      'Your Python function receives an UploadedFile object supporting metadata dict keys (file["name"], file["size"], file["type"], file["mime_type"]) and binary/file-like APIs (file.read_bytes(), file.open(), file.read(), bytes(file), and file.path). Supported formats: TXT, CSV, JSON, PDF, DOCX, XLSX, PPTX, and ZIP.',
+    ],
+    code: `import zipfile
+import modelflow as mf
+
+def inspect_file(file):
+    data = file.read_bytes()
+    info = {
+        "filename": file.name,
+        "mime_type": file.mime_type,
+        "bytes": len(data),
+    }
+    if file.name.lower().endswith(".docx"):
+        with zipfile.ZipFile(file) as zf:
+            info["entries"] = len(zf.namelist())
+            info["has_document_xml"] = "word/document.xml" in zf.namelist()
+    return info
+
+app = mf.Interface(
+    fn=inspect_file,
+    inputs=mf.FileUpload(label="Upload Document", file_types=[".docx", ".pdf", ".txt", ".csv", ".json", ".xlsx", ".pptx", ".zip"]),
+    outputs=mf.JSON(label="File Info"),
+)
+app.launch()`,
+  },
+  {
     id: 'output-components',
     title: 'Output Components',
     summary: 'Render predictions using all 8 structured output formats.',

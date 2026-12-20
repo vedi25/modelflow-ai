@@ -266,12 +266,13 @@ def test_stale_modelflow_module_reset():
 
 
 def test_health_capability_flags_and_proxy_flow():
-    assert e2b_runner.RUNNER_VERSION == "2.6.0"
+    assert e2b_runner.RUNNER_VERSION == "2.7.0"
     assert e2b_runner.INTERFACE_METADATA_SUPPORTED is True
     assert e2b_runner.IMAGE_SERIALIZATION_SUPPORTED is True
     assert e2b_runner.AUDIO_SERIALIZATION_SUPPORTED is True
     assert e2b_runner.AUDIO_UPLOAD_BYTES_SUPPORTED is True
     assert e2b_runner.IMAGE_UPLOAD_BYTES_SUPPORTED is True
+    assert e2b_runner.FILE_UPLOAD_BYTES_SUPPORTED is True
 
     main_src = open(os.path.join(REPO_ROOT, "backend/main.py"), encoding="utf-8").read()
     assert "version=RUNNER_VERSION" in main_src
@@ -281,6 +282,7 @@ def test_health_capability_flags_and_proxy_flow():
     assert '"audioSerializationSupported": AUDIO_SERIALIZATION_SUPPORTED' in main_src
     assert '"audioUploadBytesSupported": AUDIO_UPLOAD_BYTES_SUPPORTED' in main_src
     assert '"imageUploadBytesSupported": IMAGE_UPLOAD_BYTES_SUPPORTED' in main_src
+    assert '"fileUploadBytesSupported": FILE_UPLOAD_BYTES_SUPPORTED' in main_src
     assert '"pickleEnabled": False' in main_src
 
     try:

@@ -283,9 +283,109 @@ class Radio(Component):
         return val
 
 
+class UploadedFile(dict):
+    """Uploaded file object supporting metadata dict access, binary reads, and file-like APIs (zipfile, python-docx)."""
+
+    def __init__(
+        self,
+        name: str,
+        size: int,
+        mime_type: str,
+        raw_bytes: bytes,
+        path: Optional[str] = None,
+        extension: Optional[str] = None,
+    ) -> None:
+        import io
+
+        ext = extension if extension is not None else (("." + name.rsplit(".", 1)[-1].lower()) if "." in name else "")
+        super().__init__(
+            name=name,
+            size=size,
+            type=mime_type,
+            mime_type=mime_type,
+        )
+        self.name = name
+        self.size = size
+        self.type = mime_type
+        self.mime_type = mime_type
+        self.extension = ext
+        self.path = path
+        self.closed = False
+        self._raw_bytes = raw_bytes
+        self._stream = io.BytesIO(raw_bytes)
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def flush(self) -> None:
+        return None
+
+    def read(self, size: int = -1) -> bytes:
+        return self._stream.read(size)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._stream.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._stream.tell()
+
+    def read_bytes(self) -> bytes:
+        return self._raw_bytes
+
+    def getvalue(self) -> bytes:
+        return self._raw_bytes
+
+    def to_bytes(self) -> bytes:
+        return self._raw_bytes
+
+    @property
+    def bytes(self) -> bytes:
+        return self._raw_bytes
+
+    @property
+    def data(self) -> bytes:
+        return self._raw_bytes
+
+    def open(self):
+        import io
+
+        return io.BytesIO(self._raw_bytes)
+
+    def to_file_obj(self):
+        import io
+
+        return io.BytesIO(self._raw_bytes)
+
+    def __bytes__(self) -> bytes:
+        return self._raw_bytes
+
+    def __repr__(self) -> str:
+        return f"UploadedFile(name={self.name!r}, size={self.size}, mime_type={self.mime_type!r})"
+
+
 class FileUpload(Component):
     component_type = "file_upload"
     direction = "input"
+    MAX_FILE_BYTES = 8 * 1024 * 1024
+    MAX_ZIP_ENTRIES = 5000
+    MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
+    MIME_BY_EXT = {
+        ".txt": "text/plain",
+        ".csv": "text/csv",
+        ".json": "application/json",
+        ".pdf": "application/pdf",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".zip": "application/zip",
+    }
+    OOXML_PREFIX = {".docx": "word/", ".xlsx": "xl/", ".pptx": "ppt/"}
 
     def __init__(
         self,
@@ -301,20 +401,105 @@ class FileUpload(Component):
         schema.update({"fileTypes": self.file_types})
         return schema
 
-    def validate(self, raw_value: Any) -> Any:
+    @staticmethod
+    def _clean_name(raw_name: Any) -> str:
+        s = str(raw_name or "uploaded_file").replace("\\", "/").split("/")[-1]
+        s = "".join(ch for ch in s if ord(ch) >= 32 and ord(ch) != 127).strip()
+        return (s or "uploaded_file")[:120]
+
+    def _check_allowed_ext(self, name: str) -> None:
+        if not self.file_types:
+            return
+        ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+        allowed = {ft.strip().lower() for ft in self.file_types if isinstance(ft, str) and ft.strip()}
+        allowed_exts = {ft if ft.startswith(".") else "." + ft for ft in allowed if "/" not in ft}
+        if allowed_exts and ext not in allowed_exts:
+            raise ValueError(
+                f"{self.label}: unsupported file type {ext or '(none)'}. Allowed: {sorted(allowed_exts)}"
+            )
+
+    def _from_bytes(self, raw_bytes: bytes, safe_name: str, path: Optional[str] = None) -> UploadedFile:
+        import io
+        import zipfile
+
+        self._check_allowed_ext(safe_name)
+        if not raw_bytes:
+            raise ValueError(f"{self.label}: uploaded file is empty.")
+        if len(raw_bytes) > self.MAX_FILE_BYTES:
+            raise ValueError(f"{self.label}: file ({len(raw_bytes) // 1024} KB) exceeds the 8 MB upload limit.")
+        ext = ("." + safe_name.rsplit(".", 1)[-1].lower()) if "." in safe_name else ""
+        if ext not in self.MIME_BY_EXT:
+            raise ValueError(
+                f"{self.label}: unsupported file type '{ext or '(none)'}'. Supported: TXT, CSV, JSON, PDF, DOCX, XLSX, PPTX, and ZIP."
+            )
+        if ext in (".txt", ".csv", ".json"):
+            if b"\x00" in raw_bytes:
+                raise ValueError(f"{self.label}: binary content is not allowed for {ext.upper()[1:]} files.")
+            try:
+                text_val = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"{self.label}: file must be valid UTF-8 text.") from exc
+            if ext == ".json":
+                try:
+                    json.loads(text_val)
+                except Exception as exc:
+                    raise ValueError(f"{self.label}: content could not be parsed as JSON.") from exc
+            return UploadedFile(safe_name, len(raw_bytes), self.MIME_BY_EXT[ext], raw_bytes, path=path, extension=ext)
+        if ext == ".pdf":
+            if not raw_bytes.startswith(b"%PDF-"):
+                raise ValueError(f"{self.label}: invalid PDF header signature.")
+            return UploadedFile(safe_name, len(raw_bytes), self.MIME_BY_EXT[ext], raw_bytes, path=path, extension=ext)
+        if not raw_bytes.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+            raise ValueError(f"{self.label}: missing ZIP archive signature.")
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+                infos = zf.infolist()
+                if len(infos) > self.MAX_ZIP_ENTRIES:
+                    raise ValueError(f"{self.label}: archive exceeds maximum allowed entry count.")
+                total_uncomp = sum(max(0, int(zi.file_size)) for zi in infos)
+                if total_uncomp > self.MAX_ZIP_UNCOMPRESSED_BYTES:
+                    raise ValueError(f"{self.label}: archive uncompressed size exceeds the 100 MB safety limit.")
+                names = set(zf.namelist())
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"{self.label}: archive is corrupt or unreadable.") from exc
+        if ext in self.OOXML_PREFIX:
+            req_prefix = self.OOXML_PREFIX[ext]
+            if "[Content_Types].xml" not in names or not any(nm.startswith(req_prefix) for nm in names):
+                raise ValueError(f"{self.label}: missing required Office Open XML structure.")
+        return UploadedFile(safe_name, len(raw_bytes), self.MIME_BY_EXT[ext], raw_bytes, path=path, extension=ext)
+
+    def validate(self, raw_value: Any) -> Optional[UploadedFile]:
         if raw_value is None:
             return None
-        if isinstance(raw_value, dict):
-            name = str(raw_value.get("name", "uploaded_file"))
-            if self.file_types:
-                ext = ("." + name.rsplit(".", 1)[-1]).lower() if "." in name else ""
-                allowed = {ft.lower() for ft in self.file_types}
-                if ext and ext not in allowed:
-                    raise ValueError(
-                        f"{self.label}: unsupported file type {ext}. Allowed: {sorted(allowed)}"
-                    )
+        if isinstance(raw_value, UploadedFile):
+            self._check_allowed_ext(raw_value.name)
             return raw_value
-        return {"name": str(raw_value), "size": 0, "content": ""}
+        if isinstance(raw_value, (bytes, bytearray, memoryview)):
+            raise ValueError(f"{self.label}: raw bytes require a filename/extension. Pass a dict with name and dataBase64.")
+        if callable(getattr(raw_value, "read", None)):
+            chunk = raw_value.read(self.MAX_FILE_BYTES + 1)
+            if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                raise ValueError(f"{self.label}: file object must be opened in binary mode.")
+            raw_bytes = chunk.tobytes() if isinstance(chunk, memoryview) else bytes(chunk)
+            return self._from_bytes(raw_bytes, self._clean_name(getattr(raw_value, "name", "uploaded_file")))
+        if isinstance(raw_value, dict):
+            safe_name = self._clean_name(raw_value.get("name"))
+            b64_val = raw_value.get("dataBase64") or raw_value.get("dataUrl")
+            if isinstance(b64_val, str) and b64_val.strip():
+                s = b64_val.strip()
+                if s.startswith("data:") and ";base64," in s:
+                    s = s.split(";base64,", 1)[1]
+                if len(s) > int(self.MAX_FILE_BYTES * 1.4) + 128:
+                    raise ValueError(f"{self.label}: file exceeds the 8 MB upload limit.")
+                try:
+                    raw_bytes = base64.b64decode(s, validate=True)
+                except Exception as exc:
+                    raise ValueError(f"{self.label}: invalid base64 file payload.") from exc
+                return self._from_bytes(raw_bytes, safe_name)
+            raise ValueError(f"{self.label}: uploaded file content is missing. Please re-upload the file.")
+        raise ValueError(f"{self.label}: unsupported file upload input type ({type(raw_value).__name__}).")
 
 
 class UploadedImage(dict):
