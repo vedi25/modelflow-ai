@@ -36,6 +36,7 @@ import { useAuth } from '../contexts/AuthContext';
 import type {
   ComponentConfig,
   DemoVisitEvent,
+  ExecutionInterfaceSpec,
   ExecutionResult,
   InputComponentType,
   OutputComponentType,
@@ -68,6 +69,60 @@ const OUTPUT_TYPES: Array<{ value: OutputComponentType; label: string; sdkName: 
   { value: 'label', label: 'Label', sdkName: 'mf.Label' },
   { value: 'plot', label: 'Plot', sdkName: 'mf.Plot' },
 ];
+
+const ALLOWED_INPUT_TYPE_SET = new Set<string>(INPUT_TYPES.map((t) => t.value));
+const ALLOWED_OUTPUT_TYPE_SET = new Set<string>(OUTPUT_TYPES.map((t) => t.value));
+
+function sanitizeInterfaceSpec(raw?: ExecutionInterfaceSpec | null): ExecutionInterfaceSpec | null {
+  if (!raw || !Array.isArray(raw.inputs) || !Array.isArray(raw.outputs)) return null;
+  const inputs: ComponentConfig[] = [];
+  raw.inputs.slice(0, 32).forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const t = String(item.type || '').toLowerCase();
+    if (!ALLOWED_INPUT_TYPE_SET.has(t)) return;
+    inputs.push({
+      id: typeof item.id === 'string' && item.id ? item.id : `in_${idx + 1}`,
+      type: t as InputComponentType,
+      label: typeof item.label === 'string' && item.label ? item.label.slice(0, 120) : `Input ${idx + 1}`,
+      placeholder: typeof item.placeholder === 'string' ? item.placeholder.slice(0, 200) : undefined,
+      info: typeof item.info === 'string' ? item.info.slice(0, 300) : undefined,
+      defaultValue:
+        typeof item.defaultValue === 'string' ||
+        typeof item.defaultValue === 'number' ||
+        typeof item.defaultValue === 'boolean'
+          ? item.defaultValue
+          : undefined,
+      min: typeof item.min === 'number' && Number.isFinite(item.min) ? item.min : undefined,
+      max: typeof item.max === 'number' && Number.isFinite(item.max) ? item.max : undefined,
+      step: typeof item.step === 'number' && Number.isFinite(item.step) ? item.step : undefined,
+      lines: typeof item.lines === 'number' && Number.isFinite(item.lines) ? Math.max(1, Math.min(20, Math.round(item.lines))) : undefined,
+      choices: Array.isArray(item.choices) ? item.choices.slice(0, 30).map((c) => String(c).slice(0, 80)) : undefined,
+      fileTypes: Array.isArray(item.fileTypes) ? item.fileTypes.slice(0, 15).map((f) => String(f).slice(0, 20)) : undefined,
+    });
+  });
+
+  const outputs: ComponentConfig[] = [];
+  raw.outputs.slice(0, 16).forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    let t = String(item.type || '').toLowerCase();
+    if (t === 'textbox') t = 'text';
+    if (!ALLOWED_OUTPUT_TYPE_SET.has(t)) return;
+    outputs.push({
+      id: typeof item.id === 'string' && item.id ? item.id : `out_${idx + 1}`,
+      type: t as OutputComponentType,
+      label: typeof item.label === 'string' && item.label ? item.label.slice(0, 120) : `Output ${idx + 1}`,
+    });
+  });
+
+  if (inputs.length === 0 && outputs.length === 0) return null;
+  return {
+    title: typeof raw.title === 'string' ? raw.title.slice(0, 200) : undefined,
+    description: typeof raw.description === 'string' ? raw.description.slice(0, 500) : undefined,
+    launched: Boolean(raw.launched),
+    inputs,
+    outputs,
+  };
+}
 
 type StudioTab = 'code' | 'components' | 'model' | 'share' | 'history';
 
@@ -103,6 +158,7 @@ export function StudioView({
   const [execResult, setExecResult] = useState<ExecutionResult | null>(null);
   const [runningEditor, setRunningEditor] = useState(false);
   const [editorResult, setEditorResult] = useState<ExecutionResult | null>(null);
+  const [launchedInterface, setLaunchedInterface] = useState<ExecutionInterfaceSpec | null>(null);
   const [verifyingE2B, setVerifyingE2B] = useState(false);
   const [verifyNotice, setVerifyNotice] = useState('');
 
@@ -139,6 +195,7 @@ export function StudioView({
     setEnabled(project.isPublished);
     setExecResult(null);
     setEditorResult(null);
+    setLaunchedInterface(null);
     setInspectReport('');
     setSaveNotice('');
     setShareNotice('');
@@ -282,6 +339,15 @@ export function StudioView({
         executionMode: 'script',
       });
       setEditorResult(data);
+      if (data.ok && data.interface) {
+        const cleanIface = sanitizeInterfaceSpec(data.interface);
+        if (cleanIface) {
+          setLaunchedInterface(cleanIface);
+          setInputsConfig(cleanIface.inputs);
+          setOutputsConfig(cleanIface.outputs);
+          setExecResult(null);
+        }
+      }
     } finally {
       setRunningEditor(false);
     }
@@ -1300,8 +1366,8 @@ app.launch(share=True)
           </span>
         </div>
         <LiveDemoRunner
-          title={name || 'Untitled Demo'}
-          description={description}
+          title={launchedInterface?.title || name || 'Untitled Demo'}
+          description={launchedInterface?.description || description}
           inputsConfig={inputsConfig}
           outputsConfig={outputsConfig}
           onRun={handleRunPrediction}

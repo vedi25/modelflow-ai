@@ -114,10 +114,19 @@ export interface ExecutionOutputItem {
   value: unknown;
 }
 
+export interface ExecutionInterfaceSpec {
+  title?: string;
+  description?: string;
+  launched?: boolean;
+  inputs: ComponentConfig[];
+  outputs: ComponentConfig[];
+}
+
 export interface ExecutionResult {
   ok: boolean;
   engine?: string;
   outputs?: ExecutionOutputItem[];
+  interface?: ExecutionInterfaceSpec | null;
   error?: string;
   errorType?: string;
   line?: number | null;

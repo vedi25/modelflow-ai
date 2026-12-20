@@ -46,6 +46,28 @@ PACKAGE_IMPORT_MAP = {
 PKG_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,40}$")
 MAX_OUTPUT_CHARS = 16_000
 MAX_PNG_COUNT = 4
+ALLOWED_INPUT_TYPES = {
+    "textbox",
+    "number",
+    "slider",
+    "dropdown",
+    "checkbox",
+    "radio",
+    "file_upload",
+    "image_upload",
+    "audio_upload",
+    "date_picker",
+}
+ALLOWED_OUTPUT_TYPES = {
+    "text",
+    "number",
+    "image",
+    "audio",
+    "json",
+    "dataframe",
+    "label",
+    "plot",
+}
 
 # Self-contained bootstrapper executed strictly inside the isolated E2B microVM.
 # Provides lightweight modelflow component compatibility so scripts written with
@@ -91,23 +113,45 @@ def _to_json_safe(obj, _depth=0):
 
 def _build_modelflow_module():
     mod = types.ModuleType("modelflow")
+    _registry = {"created": [], "launched": []}
+    mod._registry = _registry
 
     class Component:
         component_type = "text"
         def __init__(self, label=None, value=None, info=None, **kwargs):
-            self.label = label or self.__class__.__name__
+            self.label = str(label if label is not None else self.__class__.__name__)[:120]
             self.value = value
-            self.info = info
+            self.info = str(info)[:300] if info is not None else None
         def validate(self, raw):
             return self.value if raw is None else raw
         def process_output(self, result):
             return {"type": self.component_type, "label": self.label, "value": result}
+        def to_spec(self, role="input", idx=0):
+            ct = self.component_type
+            if role == "output" and ct == "textbox":
+                ct = "text"
+            spec = {"id": f"{role}_{idx + 1}", "type": ct, "label": self.label}
+            if self.info:
+                spec["info"] = self.info
+            if self.value is not None and isinstance(self.value, (str, int, float, bool)):
+                spec["defaultValue"] = _to_json_safe(self.value)
+            return spec
 
     class Textbox(Component):
-        component_type = "text"
+        component_type = "textbox"
         def __init__(self, label="Text", value="", placeholder="", lines=1, max_length=20000, info=None, **kw):
             super().__init__(label=label, value=value, info=info)
-            self.max_length = int(max_length)
+            self.placeholder = str(placeholder or "")[:200]
+            self.lines = max(1, min(20, int(lines)))
+            self.max_length = max(1, int(max_length))
+        def to_spec(self, role="input", idx=0):
+            spec = super().to_spec(role=role, idx=idx)
+            if role == "input":
+                if self.placeholder:
+                    spec["placeholder"] = self.placeholder
+                if self.lines > 1:
+                    spec["lines"] = self.lines
+            return spec
         def validate(self, raw):
             text = "" if raw is None else str(raw)
             if len(text) > self.max_length:
@@ -123,6 +167,13 @@ def _build_modelflow_module():
             self.minimum = minimum
             self.maximum = maximum
             self.step = step
+        def to_spec(self, role="input", idx=0):
+            spec = super().to_spec(role=role, idx=idx)
+            if role == "input":
+                if self.minimum is not None: spec["min"] = float(self.minimum)
+                if self.maximum is not None: spec["max"] = float(self.maximum)
+                if self.step is not None: spec["step"] = float(self.step)
+            return spec
         def validate(self, raw):
             val = float(self.value if raw is None or raw == "" else raw)
             if math.isnan(val) or math.isinf(val):
@@ -146,6 +197,12 @@ def _build_modelflow_module():
             self.minimum = float(minimum)
             self.maximum = float(maximum)
             self.step = float(step)
+        def to_spec(self, role="input", idx=0):
+            spec = super().to_spec(role=role, idx=idx)
+            spec["min"] = self.minimum
+            spec["max"] = self.maximum
+            spec["step"] = self.step
+            return spec
         def validate(self, raw):
             val = float(self.value if raw is None else raw)
             if math.isnan(val) or math.isinf(val):
@@ -157,8 +214,12 @@ def _build_modelflow_module():
     class Dropdown(Component):
         component_type = "dropdown"
         def __init__(self, choices=(), value=None, label="Dropdown", info=None, **kw):
-            self.choices = list(choices)
+            self.choices = list(choices)[:30]
             super().__init__(label=label, value=value if value is not None else (self.choices[0] if self.choices else ""), info=info)
+        def to_spec(self, role="input", idx=0):
+            spec = super().to_spec(role=role, idx=idx)
+            spec["choices"] = [str(c)[:80] for c in self.choices]
+            return spec
         def validate(self, raw):
             val = self.value if raw is None else raw
             if self.choices and val not in self.choices:
@@ -182,6 +243,14 @@ def _build_modelflow_module():
 
     class FileUpload(Component):
         component_type = "file_upload"
+        def __init__(self, label="Upload File", file_types=None, info=None, **kw):
+            super().__init__(label=label, value=None, info=info)
+            self.file_types = [str(t)[:20] for t in (file_types or [])][:15]
+        def to_spec(self, role="input", idx=0):
+            spec = super().to_spec(role=role, idx=idx)
+            if self.file_types:
+                spec["fileTypes"] = self.file_types
+            return spec
     class ImageUpload(Component):
         component_type = "image_upload"
     class AudioUpload(Component):
@@ -252,17 +321,34 @@ def _build_modelflow_module():
 
     class Interface:
         def __init__(self, fn, inputs, outputs=None, title=None, description=None, examples=None):
+            if not callable(fn):
+                raise TypeError("fn must be a callable Python function.")
             self.fn = fn
             self.inputs = list(inputs) if isinstance(inputs, (list, tuple)) else [inputs]
             if outputs is None:
                 self.outputs = [Text(label="Output")]
             else:
                 self.outputs = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
-            self.title = title or getattr(fn, "__name__", "Prediction").replace("_", " ").title()
-            self.description = description or ""
-            self.examples = examples or []
+            raw_name = getattr(fn, "__name__", "") or ""
+            default_title = "Interactive App" if raw_name in ("", "<lambda>") else raw_name.replace("_", " ").title()
+            self.title = str(title if title is not None else default_title)[:200]
+            self.description = str(description if description is not None else (getattr(fn, "__doc__", "") or "").strip())[:500]
+            self.examples = _to_json_safe([list(r) for r in (examples or [])][:20])
+            self.launched = False
+            _registry["created"].append(self)
+        def to_spec(self):
+            return {
+                "title": self.title,
+                "description": self.description,
+                "launched": bool(self.launched),
+                "inputs": [c.to_spec(role="input", idx=i) for i, c in enumerate(self.inputs[:32])],
+                "outputs": [c.to_spec(role="output", idx=i) for i, c in enumerate(self.outputs[:16])],
+                "examples": self.examples,
+            }
         def launch(self, *args, **kwargs):
-            return None
+            self.launched = True
+            _registry["launched"].append(self)
+            return self.to_spec()
         def predict(self, raw_inputs):
             sig = inspect.signature(self.fn)
             params = list(sig.parameters.values())
@@ -329,13 +415,23 @@ try:
     with contextlib.redirect_stdout(_stdout_buf), contextlib.redirect_stderr(_stderr_buf):
         exec(_compiled, _ns)
 
-    _iface = None
-    if _execution_mode != "script":
+    _reg = getattr(_mf, "_registry", {"created": [], "launched": []})
+    _registered_iface = None
+    if _reg.get("launched"):
+        _registered_iface = _reg["launched"][-1]
+    elif _reg.get("created"):
+        _registered_iface = _reg["created"][-1]
+    else:
         for _val in _ns.values():
             if isinstance(_val, _mf.Interface):
-                _iface = _val
+                _registered_iface = _val
                 break
 
+    _iface_spec = _registered_iface.to_spec() if _registered_iface is not None else None
+
+    _iface = None
+    if _execution_mode != "script":
+        _iface = _registered_iface
         if _iface is None:
             _fn = None
             for _name in ("predict", "inference", "run", "classify", "forecast"):
@@ -351,10 +447,27 @@ try:
     if _iface is not None:
         with contextlib.redirect_stdout(_stdout_buf), contextlib.redirect_stderr(_stderr_buf):
             _outputs = _iface.predict(_raw_inputs)
-        _res = {"ok": True, "outputs": _outputs, "stdout": _stdout_buf.getvalue()[:16000], "stderr": _stderr_buf.getvalue()[:16000]}
+        _res = {
+            "ok": True,
+            "outputs": _outputs,
+            "interface": _iface_spec,
+            "stdout": _stdout_buf.getvalue()[:16000],
+            "stderr": _stderr_buf.getvalue()[:16000],
+        }
     else:
         _txt = _stdout_buf.getvalue()[:16000]
-        _res = {"ok": True, "outputs": [{"type": "text", "label": "Output", "value": _txt or "Code executed successfully (no output printed)."}], "stdout": _txt, "stderr": _stderr_buf.getvalue()[:16000]}
+        _default_msg = (
+            f"Interface ready ({len(_iface_spec['inputs'])} input(s), {len(_iface_spec['outputs'])} output(s)). Use Live Preview below to run predictions."
+            if _iface_spec is not None
+            else "Code executed successfully (no output printed)."
+        )
+        _res = {
+            "ok": True,
+            "outputs": [{"type": "text", "label": "Output", "value": _txt or _default_msg}],
+            "interface": _iface_spec,
+            "stdout": _txt,
+            "stderr": _stderr_buf.getvalue()[:16000],
+        }
 except SyntaxError as _exc:
     _res = {"ok": False, "errorType": "SyntaxError", "error": f"Line {_exc.lineno}: {_exc.msg}", "line": _exc.lineno, "stdout": _stdout_buf.getvalue()[:16000], "stderr": _stderr_buf.getvalue()[:16000]}
 except Exception as _exc:
@@ -404,6 +517,74 @@ def _scrub_secret(text: str, api_key: str) -> str:
     if api_key and api_key in text:
         return text.replace(api_key, "[REDACTED]")
     return text
+
+
+def _sanitize_component_spec(raw: Any, role: str, idx: int, api_key: str) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    allowed = ALLOWED_INPUT_TYPES if role == "input" else ALLOWED_OUTPUT_TYPES
+    raw_type = str(raw.get("type") or "").strip().lower()
+    if role == "output" and raw_type == "textbox":
+        raw_type = "text"
+    if raw_type not in allowed:
+        return None
+    label = _scrub_secret(str(raw.get("label") or f"{role.title()} {idx + 1}"), api_key)[:120]
+    spec: Dict[str, Any] = {
+        "id": f"{role}_{idx + 1}",
+        "type": raw_type,
+        "label": label,
+    }
+    if isinstance(raw.get("placeholder"), str):
+        spec["placeholder"] = _scrub_secret(raw["placeholder"], api_key)[:200]
+    if isinstance(raw.get("info"), str):
+        spec["info"] = _scrub_secret(raw["info"], api_key)[:300]
+    dv = raw.get("defaultValue")
+    if isinstance(dv, (bool, int, float)):
+        spec["defaultValue"] = dv
+    elif isinstance(dv, str):
+        spec["defaultValue"] = _scrub_secret(dv, api_key)[:1000]
+    for num_key in ("min", "max", "step"):
+        val = raw.get(num_key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            spec[num_key] = float(val)
+    if isinstance(raw.get("lines"), int) and not isinstance(raw.get("lines"), bool):
+        spec["lines"] = max(1, min(20, raw["lines"]))
+    if isinstance(raw.get("choices"), list):
+        spec["choices"] = [_scrub_secret(str(c), api_key)[:80] for c in raw["choices"][:30]]
+    if isinstance(raw.get("fileTypes"), list):
+        spec["fileTypes"] = [str(ft)[:20] for ft in raw["fileTypes"][:15]]
+    return spec
+
+
+def _sanitize_interface_metadata(raw: Any, api_key: str) -> Optional[Dict[str, Any]]:
+    """Validate and bound interface metadata returned from E2B before forwarding to the client."""
+    if not isinstance(raw, dict):
+        return None
+    raw_inputs = raw.get("inputs")
+    raw_outputs = raw.get("outputs")
+    if not isinstance(raw_inputs, list) or not isinstance(raw_outputs, list):
+        return None
+    inputs = []
+    for idx, item in enumerate(raw_inputs[:32]):
+        cleaned = _sanitize_component_spec(item, "input", idx, api_key)
+        if cleaned is not None:
+            inputs.append(cleaned)
+    outputs = []
+    for idx, item in enumerate(raw_outputs[:16]):
+        cleaned = _sanitize_component_spec(item, "output", idx, api_key)
+        if cleaned is not None:
+            outputs.append(cleaned)
+    if not inputs and not outputs:
+        return None
+    title = _scrub_secret(str(raw.get("title") or "Interactive App"), api_key)[:200]
+    description = _scrub_secret(str(raw.get("description") or ""), api_key)[:500]
+    return {
+        "title": title,
+        "description": description,
+        "launched": bool(raw.get("launched", False)),
+        "inputs": inputs,
+        "outputs": outputs,
+    }
 
 
 def _extract_result_from_execution(execution: Any, api_key: str) -> Dict[str, Any]:
@@ -464,6 +645,12 @@ def _extract_result_from_execution(execution: Any, api_key: str) -> Dict[str, An
 
     if parsed is not None:
         parsed["engine"] = "e2b"
+        if "interface" in parsed:
+            sanitized_iface = _sanitize_interface_metadata(parsed.get("interface"), api_key)
+            if sanitized_iface is not None:
+                parsed["interface"] = sanitized_iface
+            else:
+                parsed.pop("interface", None)
         if png_outputs:
             outputs = list(parsed.get("outputs") or [])
             outputs.extend(png_outputs)
