@@ -479,12 +479,16 @@ app.launch()
     assert out_audio["value"].startswith("data:audio/wav;base64,")
     assert out_audio["sizeBytes"] == len(wav)
 
-    # Regression: ImageUpload and FileUpload still pass metadata dictionaries unchanged
+    # Regression: ImageUpload now requires real image bytes and FileUpload still passes metadata dicts unchanged
+    tiny_png = base64.b64encode(
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+        b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00IEND\xaeB`\x82"
+    ).decode("ascii")
     upload_reg_code = """
 import modelflow as mf
 
 def check(img, fl):
-    return {"img": img["name"], "file": fl["name"]}
+    return {"img": img["name"], "img_bytes": len(img.read_bytes()), "file": fl["name"]}
 
 app = mf.Interface(
     fn=check,
@@ -496,12 +500,14 @@ app.launch()
     reg_res = _run_bootstrap(
         upload_reg_code,
         inputs=[
-            {"name": "photo.png", "size": 120, "type": "image/png"},
+            {"_mfImageUpload": True, "name": "photo.png", "size": 120, "type": "image/png", "dataBase64": tiny_png},
             {"name": "data.csv", "size": 45, "type": "text/csv"},
         ],
     )
     assert reg_res["ok"] is True, reg_res
-    assert reg_res["outputs"][0]["value"] == {"img": "photo.png", "file": "data.csv"}
+    assert reg_res["outputs"][0]["value"]["img"] == "photo.png"
+    assert reg_res["outputs"][0]["value"]["img_bytes"] > 0
+    assert reg_res["outputs"][0]["value"]["file"] == "data.csv"
     print("PASS modelflow_sdk parity, Audio output round-trip, ImageUpload & FileUpload regressions")
 
 

@@ -99,6 +99,36 @@ app = mf.Interface(
 app.launch()`,
   },
   {
+    id: 'image-upload',
+    title: 'Reading Uploaded Images (mf.ImageUpload)',
+    summary: 'Open uploaded images directly with Pillow or read actual image bytes and verified metadata in Python.',
+    paragraphs: [
+      'When a user uploads an image via mf.ImageUpload, ModelFlow validates the binary magic bytes, file size (max 4 MB), and pixel dimensions (max 25 megapixels) on the server, transfers the file securely into the isolated E2B sandbox, and removes the temporary file immediately after execution.',
+      'Your Python function receives an UploadedImage object that works directly with Pillow via Image.open(image), as a metadata dictionary (image["name"], image["size"], image["type"], image["mime_type"]), and as a binary source (image.read_bytes(), image.open(), image.read(), bytes(image), or image.path). Supported formats: PNG, JPEG, GIF, and WebP.',
+    ],
+    code: `from PIL import Image
+import modelflow as mf
+
+def inspect_image(image):
+    data = image.read_bytes()
+    with Image.open(image) as img:
+        return {
+            "filename": image.name,
+            "bytes": len(data),
+            "width": img.width,
+            "height": img.height,
+            "mode": img.mode,
+            "top_left_pixel": img.getpixel((0, 0)),
+        }
+
+app = mf.Interface(
+    fn=inspect_image,
+    inputs=mf.ImageUpload(label="Upload Image"),
+    outputs=mf.JSON(label="Image Info"),
+)
+app.launch()`,
+  },
+  {
     id: 'output-components',
     title: 'Output Components',
     summary: 'Render predictions using all 8 structured output formats.',

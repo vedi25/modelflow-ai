@@ -25,11 +25,12 @@ import time
 import types
 from typing import Any, Dict, List, Optional, Sequence
 
-RUNNER_VERSION = "2.5.0"
+RUNNER_VERSION = "2.6.0"
 INTERFACE_METADATA_SUPPORTED = True
 IMAGE_SERIALIZATION_SUPPORTED = True
 AUDIO_SERIALIZATION_SUPPORTED = True
 AUDIO_UPLOAD_BYTES_SUPPORTED = True
+IMAGE_UPLOAD_BYTES_SUPPORTED = True
 
 ALLOWED_PACKAGES = {
     "numpy",
@@ -55,6 +56,12 @@ MAX_PNG_COUNT = 4
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_IMAGE_PIXELS = 25_000_000
 ALLOWED_IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+IMAGE_EXT_BY_MIME = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
 SAFE_IMAGE_DATA_URL_RE = re.compile(
     r"^data:(image/(?:png|jpeg|jpg|gif|webp));base64,[A-Za-z0-9+/=]+$",
     re.IGNORECASE,
@@ -343,8 +350,105 @@ def _build_modelflow_module():
         def __repr__(self):
             return f"UploadedAudio(name={self.name!r}, size={self.size}, mime_type={self.mime_type!r})"
 
+    class UploadedImage(dict):
+        """Uploaded image file object compatible with both metadata dict access and PIL.Image.open()."""
+        def __init__(self, name, size, mime_type, raw_bytes, path=None, width=None, height=None):
+            meta = dict(
+                name=name,
+                size=size,
+                type=mime_type,
+                mime_type=mime_type,
+            )
+            if width is not None:
+                meta["width"] = width
+            if height is not None:
+                meta["height"] = height
+            super().__init__(**meta)
+            self.name = name
+            self.size = size
+            self.type = mime_type
+            self.mime_type = mime_type
+            self.path = path
+            self.width = width
+            self.height = height
+            self.closed = False
+            self._raw_bytes = raw_bytes
+            self._stream = io.BytesIO(raw_bytes)
+        def readable(self):
+            return True
+        def seekable(self):
+            return True
+        def writable(self):
+            return False
+        def flush(self):
+            return None
+        def read(self, size=-1):
+            return self._stream.read(size)
+        def seek(self, offset, whence=0):
+            return self._stream.seek(offset, whence)
+        def tell(self):
+            return self._stream.tell()
+        def read_bytes(self):
+            return self._raw_bytes
+        def getvalue(self):
+            return self._raw_bytes
+        def to_bytes(self):
+            return self._raw_bytes
+        @property
+        def bytes(self):
+            return self._raw_bytes
+        @property
+        def data(self):
+            return self._raw_bytes
+        def open(self):
+            return io.BytesIO(self._raw_bytes)
+        def to_file_obj(self):
+            return io.BytesIO(self._raw_bytes)
+        def __bytes__(self):
+            return self._raw_bytes
+        def __repr__(self):
+            dims = f", size_px={self.width}x{self.height}" if self.width and self.height else ""
+            return f"UploadedImage(name={self.name!r}, size={self.size}, mime_type={self.mime_type!r}{dims})"
+
     class ImageUpload(Component):
         component_type = "image_upload"
+        def validate(self, raw):
+            if raw is None:
+                return None
+            if isinstance(raw, UploadedImage):
+                return raw
+            if isinstance(raw, (bytes, bytearray, memoryview)):
+                raw_bytes = raw.tobytes() if isinstance(raw, memoryview) else bytes(raw)
+                return _build_uploaded_image(raw_bytes, "uploaded_image", None)
+            if isinstance(raw, dict):
+                safe_name = _clean_upload_name(raw.get("name"), default="uploaded_image")
+                sandbox_path = raw.get("sandboxPath")
+                if (
+                    isinstance(sandbox_path, str)
+                    and sandbox_path.startswith("/tmp/mf_image_in_")
+                    and ".." not in sandbox_path.split("/")
+                ):
+                    import os as _os
+                    _norm_sp = _os.path.normpath(sandbox_path)
+                    if not _norm_sp.startswith("/tmp/mf_image_in_") or not _os.path.isfile(_norm_sp) or _os.path.islink(_norm_sp):
+                        raise ValueError(f"{self.label}: uploaded image file is missing.")
+                    with open(_norm_sp, "rb") as _f:
+                        raw_bytes = _f.read(_MAX_IMG_BYTES + 1)
+                    return _build_uploaded_image(raw_bytes, safe_name, _norm_sp)
+                b64_val = raw.get("dataBase64") or raw.get("dataUrl")
+                if isinstance(b64_val, str) and b64_val.strip():
+                    s = b64_val.strip()
+                    if s.startswith("data:") and ";base64," in s:
+                        s = s.split(";base64,", 1)[1]
+                    if len(s) > int(_MAX_IMG_BYTES * 1.4) + 128:
+                        raise ValueError(f"{self.label}: image file exceeds the 4 MB upload limit.")
+                    try:
+                        raw_bytes = base64.b64decode(s, validate=True)
+                    except Exception:
+                        raise ValueError(f"{self.label}: invalid base64 image payload.")
+                    return _build_uploaded_image(raw_bytes, safe_name, None)
+                raise ValueError(f"{self.label}: uploaded image content is missing. Please re-upload the image file.")
+            raise ValueError(f"{self.label}: unsupported image upload input type ({type(raw).__name__}).")
     class AudioUpload(Component):
         component_type = "audio_upload"
         def validate(self, raw):
@@ -801,10 +905,101 @@ def _build_modelflow_module():
                 outs = [c.process_output(v) for c, v in zip(self.outputs, raw_res)]
             return outs
 
-    def _clean_upload_name(raw_name):
-        s = str(raw_name or "uploaded_audio").replace("\\", "/").split("/")[-1]
+    def _clean_upload_name(raw_name, default="uploaded_audio"):
+        s = str(raw_name or default).replace("\\", "/").split("/")[-1]
         s = "".join(ch for ch in s if ord(ch) >= 32 and ord(ch) != 127).strip()
-        return (s or "uploaded_audio")[:120]
+        return (s or default)[:120]
+
+    def _parse_image_dims(raw_bytes, mime):
+        import struct as _struct
+        n = len(raw_bytes)
+        if mime == "image/png":
+            if n < 24 or raw_bytes[12:16] != b"IHDR":
+                return None
+            return _struct.unpack(">II", raw_bytes[16:24])
+        if mime == "image/gif":
+            if n < 10:
+                return None
+            return _struct.unpack("<HH", raw_bytes[6:10])
+        if mime == "image/webp":
+            if n < 30:
+                return None
+            chunk = raw_bytes[12:16]
+            if chunk == b"VP8X":
+                w = 1 + int.from_bytes(raw_bytes[24:27], "little")
+                h = 1 + int.from_bytes(raw_bytes[27:30], "little")
+                return (w, h)
+            if chunk == b"VP8 " and raw_bytes[23:26] == b"\x9d\x01\x2a":
+                w = _struct.unpack("<H", raw_bytes[26:28])[0] & 0x3FFF
+                h = _struct.unpack("<H", raw_bytes[28:30])[0] & 0x3FFF
+                return (w, h)
+            if chunk == b"VP8L" and raw_bytes[20] == 0x2F:
+                bits = _struct.unpack("<I", raw_bytes[21:25])[0]
+                return ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+            return None
+        if mime == "image/jpeg":
+            i = 2
+            while i < n - 1:
+                if raw_bytes[i] != 0xFF:
+                    i += 1
+                    continue
+                while i < n and raw_bytes[i] == 0xFF:
+                    i += 1
+                if i >= n:
+                    break
+                marker = raw_bytes[i]
+                i += 1
+                if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                    continue
+                if i + 2 > n:
+                    break
+                seg_len = _struct.unpack(">H", raw_bytes[i:i + 2])[0]
+                if seg_len < 2 or i + seg_len > n:
+                    break
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    if i + 7 <= n:
+                        h, w = _struct.unpack(">HH", raw_bytes[i + 3:i + 7])
+                        return (w, h)
+                    return None
+                i += seg_len
+        return None
+
+    _temp_image_dirs = []
+    def _build_uploaded_image(raw_bytes, safe_name, existing_path):
+        if not raw_bytes:
+            raise ValueError("Uploaded image file is empty.")
+        if len(raw_bytes) > _MAX_IMG_BYTES:
+            raise ValueError(f"Image file ({len(raw_bytes) // 1024} KB) exceeds the 4 MB upload limit.")
+        detected = _detect_bytes_mime(raw_bytes)
+        if detected not in _ALLOWED_IMG_MIMES:
+            raise ValueError("Unsupported image format. Please upload a valid PNG, JPEG, GIF, or WebP file.")
+        dims = _parse_image_dims(raw_bytes, detected)
+        w, h = (None, None)
+        if dims is not None:
+            w, h = int(dims[0]), int(dims[1])
+            if w <= 0 or h <= 0:
+                raise ValueError("Uploaded image has invalid dimensions.")
+            if w * h > _MAX_IMG_PIXELS:
+                raise ValueError(f"Image dimensions ({w}x{h}) exceed the 25 megapixel upload limit.")
+        final_path = existing_path
+        if final_path is None:
+            import os as _os, tempfile as _tf
+            _ext_map = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
+            _td = _tf.mkdtemp(prefix="mf_image_in_")
+            _temp_image_dirs.append(_td)
+            final_path = _os.path.join(_td, "input" + _ext_map.get(detected, ".bin"))
+            _fd = _os.open(final_path, _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC, 0o600)
+            with _os.fdopen(_fd, "wb") as _tmp_f:
+                _tmp_f.write(raw_bytes)
+        return UploadedImage(
+            name=safe_name,
+            size=len(raw_bytes),
+            mime_type=detected,
+            raw_bytes=raw_bytes,
+            path=final_path,
+            width=w,
+            height=h,
+        )
 
     _temp_audio_dirs = []
     def _build_uploaded_audio(raw_bytes, safe_name, existing_path):
@@ -833,9 +1028,10 @@ def _build_modelflow_module():
             path=final_path,
         )
 
-    for cls in (Component, Textbox, Number, Slider, Dropdown, Radio, Checkbox, FileUpload, ImageUpload, AudioUpload, UploadedAudio, DatePicker, Text, Image, Audio, JSON, DataFrame, Label, Plot, Interface):
+    for cls in (Component, Textbox, Number, Slider, Dropdown, Radio, Checkbox, FileUpload, ImageUpload, UploadedImage, AudioUpload, UploadedAudio, DatePicker, Text, Image, Audio, JSON, DataFrame, Label, Plot, Interface):
         setattr(mod, cls.__name__, cls)
     mod._temp_audio_dirs = _temp_audio_dirs
+    mod._temp_image_dirs = _temp_image_dirs
     return mod
 
 _mf = _build_modelflow_module()
@@ -951,12 +1147,15 @@ finally:
     for _item in _raw_inputs:
         if isinstance(_item, dict):
             _sp = _item.get("sandboxPath")
-            if isinstance(_sp, str) and _sp.startswith("/tmp/mf_audio_in_") and ".." not in _sp.split("/"):
+            if isinstance(_sp, str) and (_sp.startswith("/tmp/mf_audio_in_") or _sp.startswith("/tmp/mf_image_in_")) and ".." not in _sp.split("/"):
                 _td_parent = _os.path.normpath(_os.path.dirname(_sp))
-                if _td_parent.startswith("/tmp/mf_audio_in_"):
+                if _td_parent.startswith("/tmp/mf_audio_in_") or _td_parent.startswith("/tmp/mf_image_in_"):
                     _shutil.rmtree(_td_parent, ignore_errors=True)
     for _td in getattr(_mf, "_temp_audio_dirs", []):
         if isinstance(_td, str) and _td.startswith("/tmp/mf_audio_in_") and ".." not in _td.split("/"):
+            _shutil.rmtree(_os.path.normpath(_td), ignore_errors=True)
+    for _td in getattr(_mf, "_temp_image_dirs", []):
+        if isinstance(_td, str) and _td.startswith("/tmp/mf_image_in_") and ".." not in _td.split("/"):
             _shutil.rmtree(_os.path.normpath(_td), ignore_errors=True)
 
 print(_marker + json.dumps(_to_json_safe(_res), default=str, allow_nan=False))
@@ -1041,7 +1240,11 @@ def validate_and_stage_audio_inputs(
         is_audio_slot = spec_type == "audio_upload"
         has_audio_marker = isinstance(item, dict) and (
             item.get("_mfAudioUpload") is True
-            or "dataBase64" in item
+            or (
+                "dataBase64" in item
+                and item.get("_mfImageUpload") is not True
+                and spec_type != "image_upload"
+            )
             or (isinstance(item.get("dataUrl"), str) and item["dataUrl"].strip().lower().startswith("data:audio/"))
         )
         if not (is_audio_slot or has_audio_marker):
@@ -1104,6 +1307,182 @@ def validate_and_stage_audio_inputs(
                 "sandboxPath": sandbox_path,
             }
         )
+
+    return sanitized, staged_files
+
+
+def detect_image_mime_from_bytes(raw_bytes: bytes) -> Optional[str]:
+    """Identify supported image MIME type strictly from binary magic bytes."""
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def parse_image_dimensions(raw_bytes: bytes, mime_type: str) -> Optional[tuple[int, int]]:
+    """Parse (width, height) from PNG/JPEG/GIF/WebP headers without decoding full pixel buffers."""
+    import struct
+
+    n = len(raw_bytes)
+    if mime_type == "image/png":
+        if n < 24 or raw_bytes[12:16] != b"IHDR":
+            return None
+        w, h = struct.unpack(">II", raw_bytes[16:24])
+        return (int(w), int(h))
+    if mime_type == "image/gif":
+        if n < 10:
+            return None
+        w, h = struct.unpack("<HH", raw_bytes[6:10])
+        return (int(w), int(h))
+    if mime_type == "image/webp":
+        if n < 30:
+            return None
+        chunk = raw_bytes[12:16]
+        if chunk == b"VP8X":
+            w = 1 + int.from_bytes(raw_bytes[24:27], "little")
+            h = 1 + int.from_bytes(raw_bytes[27:30], "little")
+            return (w, h)
+        if chunk == b"VP8 " and raw_bytes[23:26] == b"\x9d\x01\x2a":
+            w = struct.unpack("<H", raw_bytes[26:28])[0] & 0x3FFF
+            h = struct.unpack("<H", raw_bytes[28:30])[0] & 0x3FFF
+            return (int(w), int(h))
+        if chunk == b"VP8L" and raw_bytes[20] == 0x2F:
+            bits = struct.unpack("<I", raw_bytes[21:25])[0]
+            return ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+        return None
+    if mime_type == "image/jpeg":
+        i = 2
+        while i < n - 1:
+            if raw_bytes[i] != 0xFF:
+                i += 1
+                continue
+            while i < n and raw_bytes[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = raw_bytes[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if i + 2 > n:
+                break
+            seg_len = struct.unpack(">H", raw_bytes[i:i + 2])[0]
+            if seg_len < 2 or i + seg_len > n:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if i + 7 <= n:
+                    h, w = struct.unpack(">HH", raw_bytes[i + 3:i + 7])
+                    return (int(w), int(h))
+                return None
+            i += seg_len
+    return None
+
+
+def validate_and_stage_image_inputs(
+    inputs: Sequence[Any],
+    input_specs: Optional[Sequence[Dict[str, Any]]] = None,
+) -> tuple[List[Any], List[Dict[str, Any]]]:
+    """Validate uploaded image bytes server-side (magic bytes, size & pixel caps) without trusting client metadata."""
+    import uuid
+
+    specs = list(input_specs or [])
+    sanitized: List[Any] = []
+    staged_files: List[Dict[str, Any]] = []
+    request_tag = uuid.uuid4().hex[:12]
+
+    for idx, item in enumerate(inputs):
+        spec_type = ""
+        if idx < len(specs) and isinstance(specs[idx], dict):
+            spec_type = str(specs[idx].get("type") or "").strip().lower()
+        is_image_slot = spec_type == "image_upload"
+        has_image_marker = isinstance(item, dict) and (
+            item.get("_mfImageUpload") is True
+            or (isinstance(item.get("dataUrl"), str) and item["dataUrl"].strip().lower().startswith("data:image/"))
+        )
+        if not (is_image_slot or has_image_marker):
+            sanitized.append(item)
+            continue
+
+        if item is None:
+            sanitized.append(None)
+            continue
+        if not isinstance(item, dict):
+            raise ValueError(f"Input {idx + 1}: invalid image upload payload.")
+
+        b64_raw = item.get("dataBase64")
+        if not isinstance(b64_raw, str) or not b64_raw.strip():
+            data_url = item.get("dataUrl")
+            if isinstance(data_url, str) and ";base64," in data_url:
+                b64_raw = data_url.split(";base64,", 1)[1]
+            else:
+                raise ValueError(f"Input {idx + 1}: uploaded image content is missing. Please re-upload the image file.")
+
+        b64_clean = b64_raw.strip()
+        if len(b64_clean) > int(MAX_IMAGE_BYTES * 1.4) + 128:
+            raise ValueError(f"Input {idx + 1}: image file exceeds the 4 MB upload limit.")
+        try:
+            raw_bytes = base64.b64decode(b64_clean, validate=True)
+        except Exception as exc:
+            raise ValueError(f"Input {idx + 1}: invalid base64 image data.") from exc
+
+        if not raw_bytes:
+            raise ValueError(f"Input {idx + 1}: uploaded image file is empty.")
+        if len(raw_bytes) > MAX_IMAGE_BYTES:
+            raise ValueError(f"Input {idx + 1}: image file ({len(raw_bytes) // 1024} KB) exceeds the 4 MB upload limit.")
+
+        detected_mime = detect_image_mime_from_bytes(raw_bytes)
+        if detected_mime not in ALLOWED_IMAGE_MIME_TYPES:
+            raise ValueError(
+                f"Input {idx + 1}: unsupported image format. Please upload a valid PNG, JPEG, GIF, or WebP file."
+            )
+
+        dims = parse_image_dimensions(raw_bytes, detected_mime)
+        width: Optional[int] = None
+        height: Optional[int] = None
+        if dims is not None:
+            width, height = dims
+            if width <= 0 or height <= 0:
+                raise ValueError(f"Input {idx + 1}: uploaded image has invalid dimensions.")
+            if width * height > MAX_IMAGE_PIXELS:
+                raise ValueError(
+                    f"Input {idx + 1}: image dimensions ({width}x{height}) exceed the 25 megapixel upload limit."
+                )
+
+        safe_name = _sanitize_upload_filename(item.get("name"))
+        if safe_name == "uploaded_audio":
+            safe_name = "uploaded_image"
+        ext = IMAGE_EXT_BY_MIME.get(detected_mime, ".bin")
+        sandbox_path = f"/tmp/mf_image_in_{request_tag}/input_{idx}{ext}"
+        staged_entry: Dict[str, Any] = {
+            "index": idx,
+            "sandboxPath": sandbox_path,
+            "rawBytes": raw_bytes,
+            "name": safe_name,
+            "mimeType": detected_mime,
+            "size": len(raw_bytes),
+        }
+        if width is not None and height is not None:
+            staged_entry["width"] = width
+            staged_entry["height"] = height
+        staged_files.append(staged_entry)
+
+        meta_item: Dict[str, Any] = {
+            "_mfImageUpload": True,
+            "name": safe_name,
+            "size": len(raw_bytes),
+            "type": detected_mime,
+            "mimeType": detected_mime,
+            "sandboxPath": sandbox_path,
+        }
+        if width is not None and height is not None:
+            meta_item["width"] = width
+            meta_item["height"] = height
+        sanitized.append(meta_item)
 
     return sanitized, staged_files
 
@@ -1477,6 +1856,7 @@ def execute_in_e2b(
 
     try:
         sanitized_inputs, staged_audio = validate_and_stage_audio_inputs(inputs, input_specs)
+        sanitized_inputs, staged_images = validate_and_stage_image_inputs(sanitized_inputs, input_specs)
     except ValueError as exc:
         return {
             "ok": False,
@@ -1518,9 +1898,11 @@ def execute_in_e2b(
             },
         )
 
-        # Transfer verified uploaded audio files directly into the ephemeral sandbox (never logged)
+        # Transfer verified uploaded audio and image files directly into the ephemeral sandbox (never logged)
         for af in staged_audio:
             sandbox.files.write(af["sandboxPath"], af["rawBytes"])
+        for imf in staged_images:
+            sandbox.files.write(imf["sandboxPath"], imf["rawBytes"])
 
         # Check package availability inside E2B and install only missing allowlisted packages
         if safe_packages:

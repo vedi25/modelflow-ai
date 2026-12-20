@@ -730,6 +730,7 @@ async function fetchRemoteHealth(): Promise<Record<string, unknown> | null> {
       imageSerializationSupported: json.imageSerializationSupported === true,
       audioSerializationSupported: json.audioSerializationSupported === true,
       audioUploadBytesSupported: json.audioUploadBytesSupported === true,
+      imageUploadBytesSupported: json.imageUploadBytesSupported === true,
       allowedPackages: Array.isArray(json.allowedPackages) ? json.allowedPackages : [],
       pythonVersion: typeof json.pythonVersion === 'string' ? json.pythonVersion : null,
       packages: json.packages && typeof json.packages === 'object' ? json.packages : {},
@@ -809,7 +810,9 @@ function validateAndSanitizeAudioInputs(
     const hasAudioMarker =
       itemObj !== null &&
       (itemObj._mfAudioUpload === true ||
-        'dataBase64' in itemObj ||
+        ('dataBase64' in itemObj &&
+          itemObj._mfImageUpload !== true &&
+          !(specObj && String(specObj.type || '').toLowerCase() === 'image_upload')) ||
         (typeof itemObj.dataUrl === 'string' && itemObj.dataUrl.trim().toLowerCase().startsWith('data:audio/')));
 
     if (!isAudioSlot && !hasAudioMarker) {
@@ -868,6 +871,188 @@ function validateAndSanitizeAudioInputs(
   return { ok: true, inputs: next };
 }
 
+const MAX_IMAGE_UPLOAD_BYTES = 4 * 1024 * 1024;
+const MAX_IMAGE_UPLOAD_PIXELS = 25_000_000;
+
+function detectUploadedImageMime(buf: Buffer): string | null {
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (buf.length >= 6) {
+    const hdr = buf.subarray(0, 6).toString('ascii');
+    if (hdr === 'GIF87a' || hdr === 'GIF89a') return 'image/gif';
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp';
+  }
+  return null;
+}
+
+function parseUploadedImageDimensions(buf: Buffer, mime: string): { width: number; height: number } | null {
+  if (mime === 'image/png') {
+    if (buf.length < 24 || buf.subarray(12, 16).toString('ascii') !== 'IHDR') return null;
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  if (mime === 'image/gif') {
+    if (buf.length < 10) return null;
+    return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+  }
+  if (mime === 'image/webp') {
+    if (buf.length < 30) return null;
+    const chunk = buf.subarray(12, 16).toString('ascii');
+    if (chunk === 'VP8X') {
+      const width = 1 + buf.readUIntLE(24, 3);
+      const height = 1 + buf.readUIntLE(27, 3);
+      return { width, height };
+    }
+    if (chunk === 'VP8 ' && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+      return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+    }
+    if (chunk === 'VP8L' && buf[20] === 0x2f) {
+      const bits = buf.readUInt32LE(21);
+      return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+    }
+    return null;
+  }
+  if (mime === 'image/jpeg') {
+    let i = 2;
+    while (i < buf.length - 1) {
+      if (buf[i] !== 0xff) {
+        i += 1;
+        continue;
+      }
+      while (i < buf.length && buf[i] === 0xff) i += 1;
+      if (i >= buf.length) break;
+      const marker = buf[i];
+      i += 1;
+      if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        continue;
+      }
+      if (i + 2 > buf.length) break;
+      const segLen = buf.readUInt16BE(i);
+      if (segLen < 2 || i + segLen > buf.length) break;
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        if (i + 7 <= buf.length) {
+          return { width: buf.readUInt16BE(i + 5), height: buf.readUInt16BE(i + 3) };
+        }
+        return null;
+      }
+      i += segLen;
+    }
+  }
+  return null;
+}
+
+function validateAndSanitizeImageInputs(
+  inputs: unknown[],
+  inputSpecs?: unknown[]
+): { ok: true; inputs: unknown[] } | { ok: false; error: string } {
+  const specs = Array.isArray(inputSpecs) ? inputSpecs : [];
+  const next: unknown[] = [];
+
+  for (let i = 0; i < inputs.length; i += 1) {
+    const item = inputs[i];
+    const specObj = specs[i] && typeof specs[i] === 'object' ? (specs[i] as Record<string, unknown>) : null;
+    const isImageSlot = specObj && String(specObj.type || '').toLowerCase() === 'image_upload';
+    const itemObj = item && typeof item === 'object' && !Array.isArray(item) ? (item as Record<string, unknown>) : null;
+    const hasImageMarker =
+      itemObj !== null &&
+      (itemObj._mfImageUpload === true ||
+        (typeof itemObj.dataUrl === 'string' && itemObj.dataUrl.trim().toLowerCase().startsWith('data:image/')));
+
+    if (!isImageSlot && !hasImageMarker) {
+      next.push(item);
+      continue;
+    }
+
+    if (item === null || item === undefined) {
+      next.push(null);
+      continue;
+    }
+    if (!itemObj) {
+      return { ok: false, error: `Input ${i + 1}: invalid image upload payload.` };
+    }
+
+    let b64 = typeof itemObj.dataBase64 === 'string' ? itemObj.dataBase64.trim() : '';
+    if (!b64 && typeof itemObj.dataUrl === 'string' && itemObj.dataUrl.includes(';base64,')) {
+      b64 = itemObj.dataUrl.split(';base64,')[1].trim();
+    }
+    if (!b64) {
+      return { ok: false, error: `Input ${i + 1}: uploaded image content is missing. Please re-upload the image file.` };
+    }
+    if (b64.length > Math.floor(MAX_IMAGE_UPLOAD_BYTES * 1.4) + 128) {
+      return { ok: false, error: `Input ${i + 1}: image file exceeds the 4 MB upload limit.` };
+    }
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64) || b64.length % 4 !== 0) {
+      return { ok: false, error: `Input ${i + 1}: invalid base64 image payload.` };
+    }
+
+    const decoded = Buffer.from(b64, 'base64');
+    if (decoded.length === 0) {
+      return { ok: false, error: `Input ${i + 1}: uploaded image file is empty.` };
+    }
+    if (decoded.length > MAX_IMAGE_UPLOAD_BYTES) {
+      return { ok: false, error: `Input ${i + 1}: image file exceeds the 4 MB upload limit.` };
+    }
+
+    const detectedMime = detectUploadedImageMime(decoded);
+    if (!detectedMime) {
+      return {
+        ok: false,
+        error: `Input ${i + 1}: unsupported image format. Please upload a valid PNG, JPEG, GIF, or WebP file.`,
+      };
+    }
+
+    const dims = parseUploadedImageDimensions(decoded, detectedMime);
+    if (dims) {
+      if (dims.width <= 0 || dims.height <= 0) {
+        return { ok: false, error: `Input ${i + 1}: uploaded image has invalid dimensions.` };
+      }
+      if (dims.width * dims.height > MAX_IMAGE_UPLOAD_PIXELS) {
+        return {
+          ok: false,
+          error: `Input ${i + 1}: image dimensions (${dims.width}x${dims.height}) exceed the 25 megapixel upload limit.`,
+        };
+      }
+    }
+
+    const sanitizedName = sanitizeUploadFilename(itemObj.name);
+    const outObj: Record<string, unknown> = {
+      _mfImageUpload: true,
+      name: sanitizedName === 'uploaded_audio' ? 'uploaded_image' : sanitizedName,
+      size: decoded.length,
+      type: detectedMime,
+      mimeType: detectedMime,
+      dataBase64: b64,
+    };
+    if (dims) {
+      outObj.width = dims.width;
+      outObj.height = dims.height;
+    }
+    next.push(outObj);
+  }
+
+  return { ok: true, inputs: next };
+}
+
 async function executeViaEngine(payload: {
   code: string;
   inputs: unknown[];
@@ -909,13 +1094,26 @@ async function executeViaEngine(payload: {
     };
   }
 
+  const imageCheck = validateAndSanitizeImageInputs(audioCheck.inputs, payload.inputSpecs);
+  if (!imageCheck.ok) {
+    return {
+      status: 400,
+      data: {
+        ok: false,
+        engine: 'e2b',
+        errorType: 'ValidationError',
+        error: imageCheck.error,
+      },
+    };
+  }
+
   // All Python execution is delegated to E2B sandboxes via the Render FastAPI gateway.
   // No local subprocess fallback and no local /tmp model paths are ever sent.
   return fetchExternalFastApi(
     '/api/execute',
     {
       code: payload.code,
-      inputs: audioCheck.inputs,
+      inputs: imageCheck.inputs,
       inputSpecs: payload.inputSpecs,
       outputSpecs: payload.outputSpecs,
       packages: payload.isPublicDemo ? [] : payload.packages || [],
@@ -1055,6 +1253,7 @@ app.get('/api/health', async (_req, res) => {
       imageSerializationSupported: reachable && remote?.imageSerializationSupported === true,
       audioSerializationSupported: reachable && remote?.audioSerializationSupported === true,
       audioUploadBytesSupported: reachable && remote?.audioUploadBytesSupported === true,
+      imageUploadBytesSupported: reachable && remote?.imageUploadBytesSupported === true,
       allowedPackages: reachable ? (remote?.allowedPackages as string[]) || [] : [],
       pythonVersion: reachable ? (remote?.pythonVersion as string | null) : null,
       cloudflaredInstalled: cachedCloudflared,

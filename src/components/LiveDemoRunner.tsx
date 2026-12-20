@@ -612,6 +612,7 @@ export function LiveDemoRunner({
   };
 
   const MAX_AUDIO_UPLOAD_BYTES = 8 * 1024 * 1024;
+  const MAX_IMAGE_UPLOAD_BYTES = 4 * 1024 * 1024;
 
   const handleFileChange = (
     idx: number,
@@ -693,20 +694,81 @@ export function LiveDemoRunner({
       return;
     }
 
+    if (kind === 'image_upload') {
+      if (file.size === 0) {
+        updateValue(idx, null);
+        setLocalPreviews((p) => {
+          const next = { ...p };
+          delete next[idx];
+          return next;
+        });
+        setFileErrors((prev) => ({ ...prev, [idx]: 'Selected image file is empty.' }));
+        return;
+      }
+      if (file.size > MAX_IMAGE_UPLOAD_BYTES) {
+        updateValue(idx, null);
+        setLocalPreviews((p) => {
+          const next = { ...p };
+          delete next[idx];
+          return next;
+        });
+        setFileErrors((prev) => ({
+          ...prev,
+          [idx]: 'Image file exceeds the 4 MB upload limit. Please select a smaller image.',
+        }));
+        return;
+      }
+      setReadingFiles((prev) => ({ ...prev, [idx]: true }));
+      const reader = new FileReader();
+      reader.onload = () => {
+        setReadingFiles((prev) => {
+          const next = { ...prev };
+          delete next[idx];
+          return next;
+        });
+        if (typeof reader.result !== 'string' || !reader.result.includes(';base64,')) {
+          updateValue(idx, null);
+          setFileErrors((prev) => ({ ...prev, [idx]: 'Unable to read image file bytes.' }));
+          return;
+        }
+        const b64 = reader.result.split(';base64,')[1];
+        if (!b64) {
+          updateValue(idx, null);
+          setFileErrors((prev) => ({ ...prev, [idx]: 'Selected image file produced empty content.' }));
+          return;
+        }
+        setLocalPreviews((p) => ({ ...p, [idx]: reader.result as string }));
+        updateValue(idx, {
+          _mfImageUpload: true,
+          name: file.name,
+          size: file.size,
+          type: file.type || 'application/octet-stream',
+          dataBase64: b64,
+        });
+      };
+      reader.onerror = () => {
+        setReadingFiles((prev) => {
+          const next = { ...prev };
+          delete next[idx];
+          return next;
+        });
+        updateValue(idx, null);
+        setLocalPreviews((p) => {
+          const next = { ...p };
+          delete next[idx];
+          return next;
+        });
+        setFileErrors((prev) => ({ ...prev, [idx]: 'Failed to read the selected image file.' }));
+      };
+      reader.readAsDataURL(file);
+      return;
+    }
+
     updateValue(idx, {
       name: file.name,
       size: file.size,
       type: file.type || 'application/octet-stream',
     });
-    if (kind === 'image_upload') {
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === 'string') {
-          setLocalPreviews((p) => ({ ...p, [idx]: reader.result as string }));
-        }
-      };
-      reader.readAsDataURL(file);
-    }
   };
 
   const handleReset = () => {
@@ -876,17 +938,25 @@ export function LiveDemoRunner({
                           )}
                           <span className="text-xs text-slate-600 dark:text-slate-400">
                             {readingFiles[idx]
-                              ? 'Reading audio file…'
-                              : val && typeof val === 'object'
+                              ? comp.type === 'image_upload'
+                                ? 'Reading image file…'
+                                : 'Reading audio file…'
+                              : val !== null && typeof val === 'object'
                               ? (val as { name?: string }).name
-                              : `Choose ${comp.type === 'image_upload' ? 'image' : comp.type === 'audio_upload' ? 'audio (WAV, MP3, M4A, OGG, FLAC)' : 'file'}`}
+                              : `Choose ${
+                                  comp.type === 'image_upload'
+                                    ? 'image (PNG, JPEG, GIF, WebP)'
+                                    : comp.type === 'audio_upload'
+                                    ? 'audio (WAV, MP3, M4A, OGG, FLAC)'
+                                    : 'file'
+                                }`}
                           </span>
                           <input
                             type="file"
                             className="sr-only"
                             accept={
                               comp.type === 'image_upload'
-                                ? 'image/*'
+                                ? '.png,.jpg,.jpeg,.gif,.webp,image/*'
                                 : comp.type === 'audio_upload'
                                 ? '.wav,.mp3,.m4a,.ogg,.flac,audio/*'
                                 : comp.fileTypes?.join(',')
@@ -900,12 +970,15 @@ export function LiveDemoRunner({
                             }
                           />
                         </label>
-                        {comp.type === 'audio_upload' && val !== null && typeof val === 'object' && !fileErrors[idx] && (
-                          <p className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400 tabular-nums">
-                            Ready: {(val as { name?: string }).name} ·{' '}
-                            {formatImageBytes((val as { size?: number }).size) || '0 B'}
-                          </p>
-                        )}
+                        {(comp.type === 'audio_upload' || comp.type === 'image_upload') &&
+                          val !== null &&
+                          typeof val === 'object' &&
+                          !fileErrors[idx] && (
+                            <p className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400 tabular-nums">
+                              Ready: {(val as { name?: string }).name} ·{' '}
+                              {formatImageBytes((val as { size?: number }).size) || '0 B'}
+                            </p>
+                          )}
                         {fileErrors[idx] && (
                           <p
                             data-testid="file-upload-error"

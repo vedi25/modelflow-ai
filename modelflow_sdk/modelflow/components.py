@@ -317,9 +317,105 @@ class FileUpload(Component):
         return {"name": str(raw_value), "size": 0, "content": ""}
 
 
+class UploadedImage(dict):
+    """Uploaded image file object supporting metadata dict access, binary reads, and PIL.Image.open()."""
+
+    def __init__(
+        self,
+        name: str,
+        size: int,
+        mime_type: str,
+        raw_bytes: bytes,
+        path: Optional[str] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+    ) -> None:
+        import io
+
+        meta: Dict[str, Any] = dict(
+            name=name,
+            size=size,
+            type=mime_type,
+            mime_type=mime_type,
+        )
+        if width is not None:
+            meta["width"] = width
+        if height is not None:
+            meta["height"] = height
+        super().__init__(**meta)
+        self.name = name
+        self.size = size
+        self.type = mime_type
+        self.mime_type = mime_type
+        self.path = path
+        self.width = width
+        self.height = height
+        self.closed = False
+        self._raw_bytes = raw_bytes
+        self._stream = io.BytesIO(raw_bytes)
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def flush(self) -> None:
+        return None
+
+    def read(self, size: int = -1) -> bytes:
+        return self._stream.read(size)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._stream.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._stream.tell()
+
+    def read_bytes(self) -> bytes:
+        return self._raw_bytes
+
+    def getvalue(self) -> bytes:
+        return self._raw_bytes
+
+    def to_bytes(self) -> bytes:
+        return self._raw_bytes
+
+    @property
+    def bytes(self) -> bytes:
+        return self._raw_bytes
+
+    @property
+    def data(self) -> bytes:
+        return self._raw_bytes
+
+    def open(self):
+        import io
+
+        return io.BytesIO(self._raw_bytes)
+
+    def to_file_obj(self):
+        import io
+
+        return io.BytesIO(self._raw_bytes)
+
+    def __bytes__(self) -> bytes:
+        return self._raw_bytes
+
+    def __repr__(self) -> str:
+        dims = f", size_px={self.width}x{self.height}" if self.width and self.height else ""
+        return f"UploadedImage(name={self.name!r}, size={self.size}, mime_type={self.mime_type!r}{dims})"
+
+
 class ImageUpload(Component):
     component_type = "image_upload"
     direction = "input"
+    MAX_IMAGE_BYTES = 4 * 1024 * 1024
+    MAX_IMAGE_PIXELS = 25_000_000
+    ALLOWED_MIME_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 
     def __init__(
         self,
@@ -328,8 +424,123 @@ class ImageUpload(Component):
     ) -> None:
         super().__init__(label=label, info=info, value=None)
 
-    def validate(self, raw_value: Any) -> Any:
-        return raw_value
+    @staticmethod
+    def _clean_name(raw_name: Any) -> str:
+        s = str(raw_name or "uploaded_image").replace("\\", "/").split("/")[-1]
+        s = "".join(ch for ch in s if ord(ch) >= 32 and ord(ch) != 127).strip()
+        return (s or "uploaded_image")[:120]
+
+    @staticmethod
+    def _parse_dimensions(raw_bytes: bytes, mime: str) -> Optional[tuple[int, int]]:
+        import struct
+
+        n = len(raw_bytes)
+        if mime == "image/png" and n >= 24 and raw_bytes[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", raw_bytes[16:24])
+            return (int(w), int(h))
+        if mime == "image/gif" and n >= 10:
+            w, h = struct.unpack("<HH", raw_bytes[6:10])
+            return (int(w), int(h))
+        if mime == "image/webp" and n >= 30:
+            chunk = raw_bytes[12:16]
+            if chunk == b"VP8X":
+                return (
+                    1 + int.from_bytes(raw_bytes[24:27], "little"),
+                    1 + int.from_bytes(raw_bytes[27:30], "little"),
+                )
+            if chunk == b"VP8 " and raw_bytes[23:26] == b"\x9d\x01\x2a":
+                return (
+                    int(struct.unpack("<H", raw_bytes[26:28])[0] & 0x3FFF),
+                    int(struct.unpack("<H", raw_bytes[28:30])[0] & 0x3FFF),
+                )
+            if chunk == b"VP8L" and raw_bytes[20] == 0x2F:
+                bits = struct.unpack("<I", raw_bytes[21:25])[0]
+                return ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+        if mime == "image/jpeg":
+            i = 2
+            while i < n - 1:
+                if raw_bytes[i] != 0xFF:
+                    i += 1
+                    continue
+                while i < n and raw_bytes[i] == 0xFF:
+                    i += 1
+                if i >= n:
+                    break
+                marker = raw_bytes[i]
+                i += 1
+                if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                    continue
+                if i + 2 > n:
+                    break
+                seg_len = struct.unpack(">H", raw_bytes[i:i + 2])[0]
+                if seg_len < 2 or i + seg_len > n:
+                    break
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    if i + 7 <= n:
+                        h, w = struct.unpack(">HH", raw_bytes[i + 3:i + 7])
+                        return (int(w), int(h))
+                    return None
+                i += seg_len
+        return None
+
+    def _from_bytes(self, raw_bytes: bytes, safe_name: str, path: Optional[str] = None) -> UploadedImage:
+        if not raw_bytes:
+            raise ValueError(f"{self.label}: uploaded image file is empty.")
+        if len(raw_bytes) > self.MAX_IMAGE_BYTES:
+            raise ValueError(f"{self.label}: image file ({len(raw_bytes) // 1024} KB) exceeds the 4 MB upload limit.")
+        detected = Image._detect_bytes_mime(raw_bytes)
+        if detected not in self.ALLOWED_MIME_TYPES:
+            raise ValueError(
+                f"{self.label}: unsupported image format. Please upload a valid PNG, JPEG, GIF, or WebP file."
+            )
+        dims = self._parse_dimensions(raw_bytes, detected)
+        w, h = (None, None)
+        if dims is not None:
+            w, h = dims
+            if w <= 0 or h <= 0:
+                raise ValueError(f"{self.label}: uploaded image has invalid dimensions.")
+            if w * h > self.MAX_IMAGE_PIXELS:
+                raise ValueError(f"{self.label}: image dimensions ({w}x{h}) exceed the 25 megapixel upload limit.")
+        return UploadedImage(
+            name=safe_name,
+            size=len(raw_bytes),
+            mime_type=detected,
+            raw_bytes=raw_bytes,
+            path=path,
+            width=w,
+            height=h,
+        )
+
+    def validate(self, raw_value: Any) -> Optional[UploadedImage]:
+        if raw_value is None:
+            return None
+        if isinstance(raw_value, UploadedImage):
+            return raw_value
+        if isinstance(raw_value, (bytes, bytearray, memoryview)):
+            raw_bytes = raw_value.tobytes() if isinstance(raw_value, memoryview) else bytes(raw_value)
+            return self._from_bytes(raw_bytes, "uploaded_image")
+        if callable(getattr(raw_value, "read", None)):
+            chunk = raw_value.read(self.MAX_IMAGE_BYTES + 1)
+            if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                raise ValueError(f"{self.label}: image file object must be opened in binary mode.")
+            raw_bytes = chunk.tobytes() if isinstance(chunk, memoryview) else bytes(chunk)
+            return self._from_bytes(raw_bytes, self._clean_name(getattr(raw_value, "name", "uploaded_image")))
+        if isinstance(raw_value, dict):
+            safe_name = self._clean_name(raw_value.get("name"))
+            b64_val = raw_value.get("dataBase64") or raw_value.get("dataUrl")
+            if isinstance(b64_val, str) and b64_val.strip():
+                s = b64_val.strip()
+                if s.startswith("data:") and ";base64," in s:
+                    s = s.split(";base64,", 1)[1]
+                if len(s) > int(self.MAX_IMAGE_BYTES * 1.4) + 128:
+                    raise ValueError(f"{self.label}: image file exceeds the 4 MB upload limit.")
+                try:
+                    raw_bytes = base64.b64decode(s, validate=True)
+                except Exception as exc:
+                    raise ValueError(f"{self.label}: invalid base64 image payload.") from exc
+                return self._from_bytes(raw_bytes, safe_name)
+            raise ValueError(f"{self.label}: uploaded image content is missing. Please re-upload the image file.")
+        raise ValueError(f"{self.label}: unsupported image upload input type ({type(raw_value).__name__}).")
 
 
 class UploadedAudio(dict):
