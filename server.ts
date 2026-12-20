@@ -729,6 +729,7 @@ async function fetchRemoteHealth(): Promise<Record<string, unknown> | null> {
       interfaceMetadataSupported: json.interfaceMetadataSupported === true,
       imageSerializationSupported: json.imageSerializationSupported === true,
       audioSerializationSupported: json.audioSerializationSupported === true,
+      audioUploadBytesSupported: json.audioUploadBytesSupported === true,
       allowedPackages: Array.isArray(json.allowedPackages) ? json.allowedPackages : [],
       pythonVersion: typeof json.pythonVersion === 'string' ? json.pythonVersion : null,
       packages: json.packages && typeof json.packages === 'object' ? json.packages : {},
@@ -759,6 +760,114 @@ function buildExecutionDisabledResponse(): { status: number; data: Record<string
   };
 }
 
+const MAX_AUDIO_UPLOAD_BYTES = 8 * 1024 * 1024;
+const MP4_AUDIO_BRANDS = new Set(['M4A ', 'M4B ', 'M4P ', 'mp41', 'mp42', 'isom', 'iso2', 'dash']);
+
+function detectUploadedAudioMime(buf: Buffer): string | null {
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WAVE') {
+    return 'audio/wav';
+  }
+  if (buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'OggS') {
+    return 'audio/ogg';
+  }
+  if (buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'fLaC') {
+    return 'audio/flac';
+  }
+  if (buf.length >= 3 && buf.subarray(0, 3).toString('ascii') === 'ID3') {
+    return 'audio/mpeg';
+  }
+  if (buf.length >= 4 && buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0) {
+    const ver = (buf[1] >> 3) & 0x03;
+    const layer = (buf[1] >> 1) & 0x03;
+    if (ver !== 1 && layer !== 0) return 'audio/mpeg';
+  }
+  if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = buf.subarray(8, 12).toString('ascii');
+    if (MP4_AUDIO_BRANDS.has(brand)) return 'audio/mp4';
+  }
+  return null;
+}
+
+function sanitizeUploadFilename(raw: unknown): string {
+  const base = path.basename(String(raw || 'uploaded_audio').replace(/\\/g, '/'));
+  const clean = base.replace(/[\x00-\x1f\x7f]/g, '').trim();
+  return (clean || 'uploaded_audio').slice(0, 120);
+}
+
+function validateAndSanitizeAudioInputs(
+  inputs: unknown[],
+  inputSpecs?: unknown[]
+): { ok: true; inputs: unknown[] } | { ok: false; error: string } {
+  const specs = Array.isArray(inputSpecs) ? inputSpecs : [];
+  const next: unknown[] = [];
+
+  for (let i = 0; i < inputs.length; i += 1) {
+    const item = inputs[i];
+    const specObj = specs[i] && typeof specs[i] === 'object' ? (specs[i] as Record<string, unknown>) : null;
+    const isAudioSlot = specObj && String(specObj.type || '').toLowerCase() === 'audio_upload';
+    const itemObj = item && typeof item === 'object' && !Array.isArray(item) ? (item as Record<string, unknown>) : null;
+    const hasAudioMarker =
+      itemObj !== null &&
+      (itemObj._mfAudioUpload === true ||
+        'dataBase64' in itemObj ||
+        (typeof itemObj.dataUrl === 'string' && itemObj.dataUrl.trim().toLowerCase().startsWith('data:audio/')));
+
+    if (!isAudioSlot && !hasAudioMarker) {
+      next.push(item);
+      continue;
+    }
+
+    if (item === null || item === undefined) {
+      next.push(null);
+      continue;
+    }
+    if (!itemObj) {
+      return { ok: false, error: `Input ${i + 1}: invalid audio upload payload.` };
+    }
+
+    let b64 = typeof itemObj.dataBase64 === 'string' ? itemObj.dataBase64.trim() : '';
+    if (!b64 && typeof itemObj.dataUrl === 'string' && itemObj.dataUrl.includes(';base64,')) {
+      b64 = itemObj.dataUrl.split(';base64,')[1].trim();
+    }
+    if (!b64) {
+      return { ok: false, error: `Input ${i + 1}: uploaded audio content is missing. Please re-upload the file.` };
+    }
+    if (b64.length > Math.floor(MAX_AUDIO_UPLOAD_BYTES * 1.4) + 128) {
+      return { ok: false, error: `Input ${i + 1}: audio file exceeds the 8 MB upload limit.` };
+    }
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64) || b64.length % 4 !== 0) {
+      return { ok: false, error: `Input ${i + 1}: invalid base64 audio payload.` };
+    }
+
+    const decoded = Buffer.from(b64, 'base64');
+    if (decoded.length === 0) {
+      return { ok: false, error: `Input ${i + 1}: uploaded audio file is empty.` };
+    }
+    if (decoded.length > MAX_AUDIO_UPLOAD_BYTES) {
+      return { ok: false, error: `Input ${i + 1}: audio file exceeds the 8 MB upload limit.` };
+    }
+
+    const detectedMime = detectUploadedAudioMime(decoded);
+    if (!detectedMime) {
+      return {
+        ok: false,
+        error: `Input ${i + 1}: unsupported audio format. Please upload a valid WAV, MP3, M4A, OGG, or FLAC file.`,
+      };
+    }
+
+    next.push({
+      _mfAudioUpload: true,
+      name: sanitizeUploadFilename(itemObj.name),
+      size: decoded.length,
+      type: detectedMime,
+      mimeType: detectedMime,
+      dataBase64: b64,
+    });
+  }
+
+  return { ok: true, inputs: next };
+}
+
 async function executeViaEngine(payload: {
   code: string;
   inputs: unknown[];
@@ -787,13 +896,26 @@ async function executeViaEngine(payload: {
     };
   }
 
+  const audioCheck = validateAndSanitizeAudioInputs(payload.inputs, payload.inputSpecs);
+  if (!audioCheck.ok) {
+    return {
+      status: 400,
+      data: {
+        ok: false,
+        engine: 'e2b',
+        errorType: 'ValidationError',
+        error: audioCheck.error,
+      },
+    };
+  }
+
   // All Python execution is delegated to E2B sandboxes via the Render FastAPI gateway.
   // No local subprocess fallback and no local /tmp model paths are ever sent.
   return fetchExternalFastApi(
     '/api/execute',
     {
       code: payload.code,
-      inputs: payload.inputs,
+      inputs: audioCheck.inputs,
       inputSpecs: payload.inputSpecs,
       outputSpecs: payload.outputSpecs,
       packages: payload.isPublicDemo ? [] : payload.packages || [],
@@ -862,7 +984,30 @@ async function fetchPublicDemoFromFirestore(slug: string): Promise<Record<string
 const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
-app.use(express.json({ limit: '1mb' }));
+const defaultJsonParser = express.json({ limit: '1mb' });
+const executeJsonParser = express.json({ limit: '12mb' });
+app.use((req, res, next) => {
+  if (req.path === '/api/python/execute' || /^\/api\/demo\/[^/]+\/predict$/.test(req.path)) {
+    return executeJsonParser(req, res, next);
+  }
+  return defaultJsonParser(req, res, next);
+});
+app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+  if (
+    err &&
+    typeof err === 'object' &&
+    ((err as { type?: string }).type === 'entity.too.large' || (err as { status?: number }).status === 413)
+  ) {
+    res.status(413).json({
+      ok: false,
+      engine: 'e2b',
+      errorType: 'PayloadTooLarge',
+      error: 'Request payload is too large. Audio uploads must be 8 MB or smaller.',
+    });
+    return;
+  }
+  next(err);
+});
 
 // Security headers (iframe-safe)
 app.use((_req, res, next) => {
@@ -909,6 +1054,7 @@ app.get('/api/health', async (_req, res) => {
       interfaceMetadataSupported: reachable && remote?.interfaceMetadataSupported === true,
       imageSerializationSupported: reachable && remote?.imageSerializationSupported === true,
       audioSerializationSupported: reachable && remote?.audioSerializationSupported === true,
+      audioUploadBytesSupported: reachable && remote?.audioUploadBytesSupported === true,
       allowedPackages: reachable ? (remote?.allowedPackages as string[]) || [] : [],
       pythonVersion: reachable ? (remote?.pythonVersion as string | null) : null,
       cloudflaredInstalled: cachedCloudflared,

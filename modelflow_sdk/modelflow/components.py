@@ -332,9 +332,87 @@ class ImageUpload(Component):
         return raw_value
 
 
+class UploadedAudio(dict):
+    """Uploaded audio file object supporting both metadata dict access and binary reads."""
+
+    def __init__(
+        self,
+        name: str,
+        size: int,
+        mime_type: str,
+        raw_bytes: bytes,
+        path: Optional[str] = None,
+    ) -> None:
+        import io
+
+        super().__init__(
+            name=name,
+            size=size,
+            type=mime_type,
+            mime_type=mime_type,
+        )
+        self.name = name
+        self.size = size
+        self.type = mime_type
+        self.mime_type = mime_type
+        self.path = path
+        self._raw_bytes = raw_bytes
+        self._stream = io.BytesIO(raw_bytes)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._stream.read(size)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._stream.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._stream.tell()
+
+    def read_bytes(self) -> bytes:
+        return self._raw_bytes
+
+    def getvalue(self) -> bytes:
+        return self._raw_bytes
+
+    def to_bytes(self) -> bytes:
+        return self._raw_bytes
+
+    @property
+    def bytes(self) -> bytes:
+        return self._raw_bytes
+
+    @property
+    def data(self) -> bytes:
+        return self._raw_bytes
+
+    def open(self):
+        import io
+
+        return io.BytesIO(self._raw_bytes)
+
+    def to_file_obj(self):
+        import io
+
+        return io.BytesIO(self._raw_bytes)
+
+    def __bytes__(self) -> bytes:
+        return self._raw_bytes
+
+    def __repr__(self) -> str:
+        return f"UploadedAudio(name={self.name!r}, size={self.size}, mime_type={self.mime_type!r})"
+
+
 class AudioUpload(Component):
     component_type = "audio_upload"
     direction = "input"
+    MAX_AUDIO_BYTES = 8 * 1024 * 1024
+    ALLOWED_MIME_TYPES = {
+        "audio/wav",
+        "audio/mpeg",
+        "audio/mp4",
+        "audio/ogg",
+        "audio/flac",
+    }
 
     def __init__(
         self,
@@ -343,8 +421,60 @@ class AudioUpload(Component):
     ) -> None:
         super().__init__(label=label, info=info, value=None)
 
-    def validate(self, raw_value: Any) -> Any:
-        return raw_value
+    @staticmethod
+    def _clean_name(raw_name: Any) -> str:
+        s = str(raw_name or "uploaded_audio").replace("\\", "/").split("/")[-1]
+        s = "".join(ch for ch in s if ord(ch) >= 32 and ord(ch) != 127).strip()
+        return (s or "uploaded_audio")[:120]
+
+    def _from_bytes(self, raw_bytes: bytes, safe_name: str, path: Optional[str] = None) -> UploadedAudio:
+        if not raw_bytes:
+            raise ValueError(f"{self.label}: uploaded audio file is empty.")
+        if len(raw_bytes) > self.MAX_AUDIO_BYTES:
+            raise ValueError(f"{self.label}: audio file ({len(raw_bytes) // 1024} KB) exceeds the 8 MB upload limit.")
+        detected = Audio._detect_audio_mime(raw_bytes)
+        if detected not in self.ALLOWED_MIME_TYPES:
+            raise ValueError(
+                f"{self.label}: unsupported audio format. Please upload a valid WAV, MP3, M4A, OGG, or FLAC file."
+            )
+        return UploadedAudio(
+            name=safe_name,
+            size=len(raw_bytes),
+            mime_type=detected,
+            raw_bytes=raw_bytes,
+            path=path,
+        )
+
+    def validate(self, raw_value: Any) -> Optional[UploadedAudio]:
+        if raw_value is None:
+            return None
+        if isinstance(raw_value, UploadedAudio):
+            return raw_value
+        if isinstance(raw_value, (bytes, bytearray, memoryview)):
+            raw_bytes = raw_value.tobytes() if isinstance(raw_value, memoryview) else bytes(raw_value)
+            return self._from_bytes(raw_bytes, "upload")
+        if callable(getattr(raw_value, "read", None)):
+            chunk = raw_value.read(self.MAX_AUDIO_BYTES + 1)
+            if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                raise ValueError(f"{self.label}: audio file object must be opened in binary mode.")
+            raw_bytes = chunk.tobytes() if isinstance(chunk, memoryview) else bytes(chunk)
+            return self._from_bytes(raw_bytes, self._clean_name(getattr(raw_value, "name", "upload")))
+        if isinstance(raw_value, dict):
+            safe_name = self._clean_name(raw_value.get("name"))
+            b64_val = raw_value.get("dataBase64") or raw_value.get("dataUrl")
+            if isinstance(b64_val, str) and b64_val.strip():
+                s = b64_val.strip()
+                if s.startswith("data:") and ";base64," in s:
+                    s = s.split(";base64,", 1)[1]
+                if len(s) > int(self.MAX_AUDIO_BYTES * 1.4) + 128:
+                    raise ValueError(f"{self.label}: audio file exceeds the 8 MB upload limit.")
+                try:
+                    raw_bytes = base64.b64decode(s, validate=True)
+                except Exception as exc:
+                    raise ValueError(f"{self.label}: invalid base64 audio payload.") from exc
+                return self._from_bytes(raw_bytes, safe_name)
+            raise ValueError(f"{self.label}: uploaded audio content is missing. Please re-upload the audio file.")
+        raise ValueError(f"{self.label}: unsupported audio upload input type ({type(raw_value).__name__}).")
 
 
 class DatePicker(Component):
@@ -548,7 +678,7 @@ class Audio(Component):
         "audio/mp3": "audio/mpeg",
         "audio/x-m4a": "audio/mp4",
     }
-    MP4_AUDIO_BRANDS = (b"M4A ", b"M4B ", b"mp41", b"mp42", b"isom", b"iso2", b"dash")
+    MP4_AUDIO_BRANDS = (b"M4A ", b"M4B ", b"M4P ", b"mp41", b"mp42", b"isom", b"iso2", b"dash")
 
     @classmethod
     def _detect_audio_mime(cls, raw: bytes) -> Optional[str]:

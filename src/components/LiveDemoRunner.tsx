@@ -593,10 +593,14 @@ export function LiveDemoRunner({
 }: LiveDemoRunnerProps) {
   const [values, setValues] = useState<unknown[]>(() => inputsConfig.map(getInitialValue));
   const [localPreviews, setLocalPreviews] = useState<Record<number, string>>({});
+  const [readingFiles, setReadingFiles] = useState<Record<number, boolean>>({});
+  const [fileErrors, setFileErrors] = useState<Record<number, string>>({});
 
   useEffect(() => {
     setValues(inputsConfig.map(getInitialValue));
     setLocalPreviews({});
+    setReadingFiles({});
+    setFileErrors({});
   }, [inputsConfig]);
 
   const updateValue = (idx: number, val: unknown) => {
@@ -607,7 +611,19 @@ export function LiveDemoRunner({
     });
   };
 
-  const handleFileChange = (idx: number, file: File | null, isImage = false) => {
+  const MAX_AUDIO_UPLOAD_BYTES = 8 * 1024 * 1024;
+
+  const handleFileChange = (
+    idx: number,
+    file: File | null,
+    kind: 'file_upload' | 'image_upload' | 'audio_upload'
+  ) => {
+    setFileErrors((prev) => {
+      const next = { ...prev };
+      delete next[idx];
+      return next;
+    });
+
     if (!file) {
       updateValue(idx, null);
       setLocalPreviews((p) => {
@@ -615,14 +631,74 @@ export function LiveDemoRunner({
         delete next[idx];
         return next;
       });
+      setReadingFiles((p) => {
+        const next = { ...p };
+        delete next[idx];
+        return next;
+      });
       return;
     }
+
+    if (kind === 'audio_upload') {
+      if (file.size === 0) {
+        updateValue(idx, null);
+        setFileErrors((prev) => ({ ...prev, [idx]: 'Selected audio file is empty.' }));
+        return;
+      }
+      if (file.size > MAX_AUDIO_UPLOAD_BYTES) {
+        updateValue(idx, null);
+        setFileErrors((prev) => ({
+          ...prev,
+          [idx]: 'Audio file exceeds the 8 MB upload limit. Please select a smaller file.',
+        }));
+        return;
+      }
+      setReadingFiles((prev) => ({ ...prev, [idx]: true }));
+      const reader = new FileReader();
+      reader.onload = () => {
+        setReadingFiles((prev) => {
+          const next = { ...prev };
+          delete next[idx];
+          return next;
+        });
+        if (typeof reader.result !== 'string' || !reader.result.includes(';base64,')) {
+          updateValue(idx, null);
+          setFileErrors((prev) => ({ ...prev, [idx]: 'Unable to read audio file bytes.' }));
+          return;
+        }
+        const b64 = reader.result.split(';base64,')[1];
+        if (!b64) {
+          updateValue(idx, null);
+          setFileErrors((prev) => ({ ...prev, [idx]: 'Selected audio file produced empty content.' }));
+          return;
+        }
+        updateValue(idx, {
+          _mfAudioUpload: true,
+          name: file.name,
+          size: file.size,
+          type: file.type || 'application/octet-stream',
+          dataBase64: b64,
+        });
+      };
+      reader.onerror = () => {
+        setReadingFiles((prev) => {
+          const next = { ...prev };
+          delete next[idx];
+          return next;
+        });
+        updateValue(idx, null);
+        setFileErrors((prev) => ({ ...prev, [idx]: 'Failed to read the selected audio file.' }));
+      };
+      reader.readAsDataURL(file);
+      return;
+    }
+
     updateValue(idx, {
       name: file.name,
       size: file.size,
       type: file.type || 'application/octet-stream',
     });
-    if (isImage) {
+    if (kind === 'image_upload') {
       const reader = new FileReader();
       reader.onload = () => {
         if (typeof reader.result === 'string') {
@@ -636,11 +712,17 @@ export function LiveDemoRunner({
   const handleReset = () => {
     setValues(inputsConfig.map(getInitialValue));
     setLocalPreviews({});
+    setReadingFiles({});
+    setFileErrors({});
     onResetResult?.();
   };
 
+  const hasPendingReads = Object.values(readingFiles).some(Boolean);
+  const hasFileErrors = Object.values(fileErrors).some(Boolean);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (hasPendingReads || hasFileErrors) return;
     await onRun(values);
   };
 
@@ -793,9 +875,11 @@ export function LiveDemoRunner({
                             <FileUp className="w-4 h-4 text-indigo-500" />
                           )}
                           <span className="text-xs text-slate-600 dark:text-slate-400">
-                            {val && typeof val === 'object'
+                            {readingFiles[idx]
+                              ? 'Reading audio file…'
+                              : val && typeof val === 'object'
                               ? (val as { name?: string }).name
-                              : `Choose ${comp.type === 'image_upload' ? 'image' : comp.type === 'audio_upload' ? 'audio' : 'file'}`}
+                              : `Choose ${comp.type === 'image_upload' ? 'image' : comp.type === 'audio_upload' ? 'audio (WAV, MP3, M4A, OGG, FLAC)' : 'file'}`}
                           </span>
                           <input
                             type="file"
@@ -804,12 +888,33 @@ export function LiveDemoRunner({
                               comp.type === 'image_upload'
                                 ? 'image/*'
                                 : comp.type === 'audio_upload'
-                                ? 'audio/*'
+                                ? '.wav,.mp3,.m4a,.ogg,.flac,audio/*'
                                 : comp.fileTypes?.join(',')
                             }
-                            onChange={(e) => handleFileChange(idx, e.target.files?.[0] || null, comp.type === 'image_upload')}
+                            onChange={(e) =>
+                              handleFileChange(
+                                idx,
+                                e.target.files?.[0] || null,
+                                comp.type as 'file_upload' | 'image_upload' | 'audio_upload'
+                              )
+                            }
                           />
                         </label>
+                        {comp.type === 'audio_upload' && val !== null && typeof val === 'object' && !fileErrors[idx] && (
+                          <p className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400 tabular-nums">
+                            Ready: {(val as { name?: string }).name} ·{' '}
+                            {formatImageBytes((val as { size?: number }).size) || '0 B'}
+                          </p>
+                        )}
+                        {fileErrors[idx] && (
+                          <p
+                            data-testid="file-upload-error"
+                            className="text-[11px] text-rose-600 dark:text-rose-400 flex items-center gap-1.5"
+                          >
+                            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                            <span>{fileErrors[idx]}</span>
+                          </p>
+                        )}
                         {localPreviews[idx] && (
                           <img
                             src={localPreviews[idx]}
@@ -828,7 +933,7 @@ export function LiveDemoRunner({
           <div className="flex items-center gap-2.5 pt-2">
             <button
               type="submit"
-              disabled={running || executionDisabled}
+              disabled={running || executionDisabled || hasPendingReads || hasFileErrors}
               className="flex-1 inline-flex items-center justify-center gap-2 h-10 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium transition-colors disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
             >
               <Play className="w-4 h-4" />

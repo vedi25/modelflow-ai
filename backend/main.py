@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 from backend.e2b_runner import (
     ALLOWED_PACKAGES,
     AUDIO_SERIALIZATION_SUPPORTED,
+    AUDIO_UPLOAD_BYTES_SUPPORTED,
     IMAGE_SERIALIZATION_SUPPORTED,
     INTERFACE_METADATA_SUPPORTED,
     RUNNER_VERSION,
@@ -246,6 +247,7 @@ def health() -> Dict[str, Any]:
         "interfaceMetadataSupported": INTERFACE_METADATA_SUPPORTED,
         "imageSerializationSupported": IMAGE_SERIALIZATION_SUPPORTED,
         "audioSerializationSupported": AUDIO_SERIALIZATION_SUPPORTED,
+        "audioUploadBytesSupported": AUDIO_UPLOAD_BYTES_SUPPORTED,
         "authConfigured": _validate_secret_config(),
         "pythonVersion": f"Python {sys.version.split()[0]}",
         "allowedPackages": sorted(ALLOWED_PACKAGES),

@@ -23,6 +23,7 @@ from .components import (
     Slider,
     Text,
     Textbox,
+    UploadedAudio,
 )
 from .inspector import inspect_function, match_inputs_to_signature
 from .interface import Interface
@@ -43,6 +44,7 @@ __all__ = [
     "FileUpload",
     "ImageUpload",
     "AudioUpload",
+    "UploadedAudio",
     "DatePicker",
     # Outputs
     "Text",

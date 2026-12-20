@@ -25,10 +25,11 @@ import time
 import types
 from typing import Any, Dict, List, Optional, Sequence
 
-RUNNER_VERSION = "2.4.0"
+RUNNER_VERSION = "2.5.0"
 INTERFACE_METADATA_SUPPORTED = True
 IMAGE_SERIALIZATION_SUPPORTED = True
 AUDIO_SERIALIZATION_SUPPORTED = True
+AUDIO_UPLOAD_BYTES_SUPPORTED = True
 
 ALLOWED_PACKAGES = {
     "numpy",
@@ -79,6 +80,21 @@ SAFE_AUDIO_DATA_URL_RE = re.compile(
     re.IGNORECASE,
 )
 RAW_BYTES_REPR_RE = re.compile(r"^[bB]['\"]")
+ALLOWED_UPLOAD_AUDIO_MIME_TYPES = {
+    "audio/wav",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/ogg",
+    "audio/flac",
+}
+AUDIO_EXT_BY_MIME = {
+    "audio/wav": ".wav",
+    "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/ogg": ".ogg",
+    "audio/flac": ".flac",
+}
+MP4_AUDIO_BRANDS = (b"M4A ", b"M4B ", b"M4P ", b"mp41", b"mp42", b"isom", b"iso2", b"dash")
 ALLOWED_INPUT_TYPES = {
     "textbox",
     "number",
@@ -284,10 +300,90 @@ def _build_modelflow_module():
             if self.file_types:
                 spec["fileTypes"] = self.file_types
             return spec
+    class UploadedAudio(dict):
+        """Uploaded audio file object with both metadata dict access and binary reading APIs."""
+        def __init__(self, name, size, mime_type, raw_bytes, path=None):
+            super().__init__(
+                name=name,
+                size=size,
+                type=mime_type,
+                mime_type=mime_type,
+            )
+            self.name = name
+            self.size = size
+            self.type = mime_type
+            self.mime_type = mime_type
+            self.path = path
+            self._raw_bytes = raw_bytes
+            self._stream = io.BytesIO(raw_bytes)
+        def read(self, size=-1):
+            return self._stream.read(size)
+        def seek(self, offset, whence=0):
+            return self._stream.seek(offset, whence)
+        def tell(self):
+            return self._stream.tell()
+        def read_bytes(self):
+            return self._raw_bytes
+        def getvalue(self):
+            return self._raw_bytes
+        def to_bytes(self):
+            return self._raw_bytes
+        @property
+        def bytes(self):
+            return self._raw_bytes
+        @property
+        def data(self):
+            return self._raw_bytes
+        def open(self):
+            return io.BytesIO(self._raw_bytes)
+        def to_file_obj(self):
+            return io.BytesIO(self._raw_bytes)
+        def __bytes__(self):
+            return self._raw_bytes
+        def __repr__(self):
+            return f"UploadedAudio(name={self.name!r}, size={self.size}, mime_type={self.mime_type!r})"
+
     class ImageUpload(Component):
         component_type = "image_upload"
     class AudioUpload(Component):
         component_type = "audio_upload"
+        def validate(self, raw):
+            if raw is None:
+                return None
+            if isinstance(raw, UploadedAudio):
+                return raw
+            if isinstance(raw, (bytes, bytearray, memoryview)):
+                raw_bytes = raw.tobytes() if isinstance(raw, memoryview) else bytes(raw)
+                return _build_uploaded_audio(raw_bytes, "upload", None)
+            if isinstance(raw, dict):
+                safe_name = _clean_upload_name(raw.get("name"))
+                sandbox_path = raw.get("sandboxPath")
+                if (
+                    isinstance(sandbox_path, str)
+                    and sandbox_path.startswith("/tmp/mf_audio_in_")
+                    and ".." not in sandbox_path.split("/")
+                ):
+                    import os as _os
+                    _norm_sp = _os.path.normpath(sandbox_path)
+                    if not _norm_sp.startswith("/tmp/mf_audio_in_") or not _os.path.isfile(_norm_sp) or _os.path.islink(_norm_sp):
+                        raise ValueError(f"{self.label}: uploaded audio file is missing.")
+                    with open(_norm_sp, "rb") as _f:
+                        raw_bytes = _f.read(_MAX_AUDIO_BYTES + 1)
+                    return _build_uploaded_audio(raw_bytes, safe_name, _norm_sp)
+                b64_val = raw.get("dataBase64") or raw.get("dataUrl")
+                if isinstance(b64_val, str) and b64_val.strip():
+                    s = b64_val.strip()
+                    if s.startswith("data:") and ";base64," in s:
+                        s = s.split(";base64,", 1)[1]
+                    if len(s) > int(_MAX_AUDIO_BYTES * 1.4) + 128:
+                        raise ValueError(f"{self.label}: audio file exceeds the 8 MB upload limit.")
+                    try:
+                        raw_bytes = base64.b64decode(s, validate=True)
+                    except Exception:
+                        raise ValueError(f"{self.label}: invalid base64 audio payload.")
+                    return _build_uploaded_audio(raw_bytes, safe_name, None)
+                raise ValueError(f"{self.label}: uploaded audio content is missing. Please re-upload the audio file.")
+            raise ValueError(f"{self.label}: unsupported audio upload input type ({type(raw).__name__}).")
     class DatePicker(Component):
         component_type = "date_picker"
 
@@ -462,7 +558,7 @@ def _build_modelflow_module():
         "audio/mp3": "audio/mpeg",
         "audio/x-m4a": "audio/mp4",
     }
-    _MP4_AUDIO_BRANDS = (b"M4A ", b"M4B ", b"mp41", b"mp42", b"isom", b"iso2", b"dash")
+    _MP4_AUDIO_BRANDS = (b"M4A ", b"M4B ", b"M4P ", b"mp41", b"mp42", b"isom", b"iso2", b"dash")
 
     def _detect_audio_mime(raw_bytes):
         if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE":
@@ -705,8 +801,41 @@ def _build_modelflow_module():
                 outs = [c.process_output(v) for c, v in zip(self.outputs, raw_res)]
             return outs
 
-    for cls in (Component, Textbox, Number, Slider, Dropdown, Radio, Checkbox, FileUpload, ImageUpload, AudioUpload, DatePicker, Text, Image, Audio, JSON, DataFrame, Label, Plot, Interface):
+    def _clean_upload_name(raw_name):
+        s = str(raw_name or "uploaded_audio").replace("\\", "/").split("/")[-1]
+        s = "".join(ch for ch in s if ord(ch) >= 32 and ord(ch) != 127).strip()
+        return (s or "uploaded_audio")[:120]
+
+    _temp_audio_dirs = []
+    def _build_uploaded_audio(raw_bytes, safe_name, existing_path):
+        if not raw_bytes:
+            raise ValueError("Uploaded audio file is empty.")
+        if len(raw_bytes) > _MAX_AUDIO_BYTES:
+            raise ValueError(f"Audio file ({len(raw_bytes) // 1024} KB) exceeds the 8 MB upload limit.")
+        detected = _detect_audio_mime(raw_bytes)
+        if detected not in ("audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/flac"):
+            raise ValueError("Unsupported audio format. Please upload a valid WAV, MP3, M4A, OGG, or FLAC file.")
+        final_path = existing_path
+        if final_path is None:
+            import os as _os, tempfile as _tf
+            _ext_map = {"audio/wav": ".wav", "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audio/ogg": ".ogg", "audio/flac": ".flac"}
+            _td = _tf.mkdtemp(prefix="mf_audio_in_")
+            _temp_audio_dirs.append(_td)
+            final_path = _os.path.join(_td, "input" + _ext_map.get(detected, ".bin"))
+            _fd = _os.open(final_path, _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC, 0o600)
+            with _os.fdopen(_fd, "wb") as _tmp_f:
+                _tmp_f.write(raw_bytes)
+        return UploadedAudio(
+            name=safe_name,
+            size=len(raw_bytes),
+            mime_type=detected,
+            raw_bytes=raw_bytes,
+            path=final_path,
+        )
+
+    for cls in (Component, Textbox, Number, Slider, Dropdown, Radio, Checkbox, FileUpload, ImageUpload, AudioUpload, UploadedAudio, DatePicker, Text, Image, Audio, JSON, DataFrame, Label, Plot, Interface):
         setattr(mod, cls.__name__, cls)
+    mod._temp_audio_dirs = _temp_audio_dirs
     return mod
 
 _mf = _build_modelflow_module()
@@ -817,6 +946,19 @@ except Exception as _exc:
     _tb = ("Traceback (user script):\n" + "\n".join(_tb_lines[-6:]) + f"\n{type(_exc).__name__}: {_exc}") if _tb_lines else f"{type(_exc).__name__}: {_exc}"
     _res = {"ok": False, "errorType": type(_exc).__name__, "error": str(_exc), "line": _line, "traceback": _tb, "stdout": _stdout_buf.getvalue()[:16000], "stderr": _stderr_buf.getvalue()[:16000]}
 
+finally:
+    import os as _os, shutil as _shutil
+    for _item in _raw_inputs:
+        if isinstance(_item, dict):
+            _sp = _item.get("sandboxPath")
+            if isinstance(_sp, str) and _sp.startswith("/tmp/mf_audio_in_") and ".." not in _sp.split("/"):
+                _td_parent = _os.path.normpath(_os.path.dirname(_sp))
+                if _td_parent.startswith("/tmp/mf_audio_in_"):
+                    _shutil.rmtree(_td_parent, ignore_errors=True)
+    for _td in getattr(_mf, "_temp_audio_dirs", []):
+        if isinstance(_td, str) and _td.startswith("/tmp/mf_audio_in_") and ".." not in _td.split("/"):
+            _shutil.rmtree(_os.path.normpath(_td), ignore_errors=True)
+
 print(_marker + json.dumps(_to_json_safe(_res), default=str, allow_nan=False))
 '''
 
@@ -848,6 +990,122 @@ def validate_requested_packages(packages: Optional[Sequence[str]]) -> List[str]:
         if len(validated) > 8:
             raise ValueError("A maximum of 8 optional packages can be installed per execution.")
     return validated
+
+
+def detect_audio_mime_from_bytes(raw_bytes: bytes) -> Optional[str]:
+    """Identify supported audio MIME type strictly from binary magic bytes."""
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE":
+        return "audio/wav"
+    if raw_bytes.startswith(b"OggS"):
+        return "audio/ogg"
+    if raw_bytes.startswith(b"fLaC"):
+        return "audio/flac"
+    if raw_bytes.startswith(b"ID3"):
+        return "audio/mpeg"
+    if len(raw_bytes) >= 4 and raw_bytes[0] == 0xFF and (raw_bytes[1] & 0xE0) == 0xE0:
+        ver = (raw_bytes[1] >> 3) & 0x03
+        layer = (raw_bytes[1] >> 1) & 0x03
+        if ver != 1 and layer != 0:
+            return "audio/mpeg"
+    if len(raw_bytes) >= 12 and raw_bytes[4:8] == b"ftyp" and raw_bytes[8:12] in MP4_AUDIO_BRANDS:
+        return "audio/mp4"
+    return None
+
+
+def _sanitize_upload_filename(raw_name: Any) -> str:
+    base = str(raw_name or "uploaded_audio").replace("\\", "/").split("/")[-1]
+    cleaned = "".join(ch for ch in base if ord(ch) >= 32 and ord(ch) != 127).strip()
+    return (cleaned or "uploaded_audio")[:120]
+
+
+def validate_and_stage_audio_inputs(
+    inputs: Sequence[Any],
+    input_specs: Optional[Sequence[Dict[str, Any]]] = None,
+) -> tuple[List[Any], List[Dict[str, Any]]]:
+    """Validate uploaded audio bytes server-side without trusting client metadata.
+
+    Returns (sanitized_inputs, staged_files) where staged_files hold raw bytes
+    to be written into ephemeral E2B sandbox temp paths via sandbox.files.write().
+    """
+    import uuid
+
+    specs = list(input_specs or [])
+    sanitized: List[Any] = []
+    staged_files: List[Dict[str, Any]] = []
+    request_tag = uuid.uuid4().hex[:12]
+
+    for idx, item in enumerate(inputs):
+        spec_type = ""
+        if idx < len(specs) and isinstance(specs[idx], dict):
+            spec_type = str(specs[idx].get("type") or "").strip().lower()
+        is_audio_slot = spec_type == "audio_upload"
+        has_audio_marker = isinstance(item, dict) and (
+            item.get("_mfAudioUpload") is True
+            or "dataBase64" in item
+            or (isinstance(item.get("dataUrl"), str) and item["dataUrl"].strip().lower().startswith("data:audio/"))
+        )
+        if not (is_audio_slot or has_audio_marker):
+            sanitized.append(item)
+            continue
+
+        if item is None:
+            sanitized.append(None)
+            continue
+        if not isinstance(item, dict):
+            raise ValueError(f"Input {idx + 1}: invalid audio upload payload.")
+
+        b64_raw = item.get("dataBase64")
+        if not isinstance(b64_raw, str) or not b64_raw.strip():
+            data_url = item.get("dataUrl")
+            if isinstance(data_url, str) and ";base64," in data_url:
+                b64_raw = data_url.split(";base64,", 1)[1]
+            else:
+                raise ValueError(f"Input {idx + 1}: uploaded audio content is missing. Please re-upload the file.")
+
+        b64_clean = b64_raw.strip()
+        if len(b64_clean) > int(MAX_AUDIO_BYTES * 1.4) + 128:
+            raise ValueError(f"Input {idx + 1}: audio file exceeds the 8 MB upload limit.")
+        try:
+            raw_bytes = base64.b64decode(b64_clean, validate=True)
+        except Exception as exc:
+            raise ValueError(f"Input {idx + 1}: invalid base64 audio data.") from exc
+
+        if not raw_bytes:
+            raise ValueError(f"Input {idx + 1}: uploaded audio file is empty.")
+        if len(raw_bytes) > MAX_AUDIO_BYTES:
+            raise ValueError(f"Input {idx + 1}: audio file ({len(raw_bytes) // 1024} KB) exceeds the 8 MB upload limit.")
+
+        detected_mime = detect_audio_mime_from_bytes(raw_bytes)
+        if detected_mime not in ALLOWED_UPLOAD_AUDIO_MIME_TYPES:
+            raise ValueError(
+                f"Input {idx + 1}: unsupported audio format. Please upload a valid WAV, MP3, M4A, OGG, or FLAC file."
+            )
+
+        safe_name = _sanitize_upload_filename(item.get("name"))
+        ext = AUDIO_EXT_BY_MIME.get(detected_mime, ".bin")
+        sandbox_path = f"/tmp/mf_audio_in_{request_tag}/input_{idx}{ext}"
+        staged_files.append(
+            {
+                "index": idx,
+                "sandboxPath": sandbox_path,
+                "rawBytes": raw_bytes,
+                "name": safe_name,
+                "mimeType": detected_mime,
+                "size": len(raw_bytes),
+            }
+        )
+        sanitized.append(
+            {
+                "_mfAudioUpload": True,
+                "name": safe_name,
+                "size": len(raw_bytes),
+                "type": detected_mime,
+                "mimeType": detected_mime,
+                "sandboxPath": sandbox_path,
+            }
+        )
+
+    return sanitized, staged_files
 
 
 def _scrub_secret(text: str, api_key: str) -> str:
@@ -1217,6 +1475,16 @@ def execute_in_e2b(
             "error": str(exc),
         }
 
+    try:
+        sanitized_inputs, staged_audio = validate_and_stage_audio_inputs(inputs, input_specs)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "engine": "e2b",
+            "errorType": "ValidationError",
+            "error": str(exc),
+        }
+
     from e2b_code_interpreter import Sandbox  # imported lazily for clean health checks
 
     safe_timeout = max(5, min(60, int(timeout_sec)))
@@ -1226,7 +1494,7 @@ def execute_in_e2b(
         json.dumps(
             {
                 "code": code,
-                "inputs": inputs,
+                "inputs": sanitized_inputs,
                 "inputSpecs": input_specs,
                 "outputSpecs": output_specs,
                 "executionMode": safe_mode,
@@ -1249,6 +1517,10 @@ def execute_in_e2b(
                 "scope": "public" if is_public_demo else (user_scope or "authenticated")[:64],
             },
         )
+
+        # Transfer verified uploaded audio files directly into the ephemeral sandbox (never logged)
+        for af in staged_audio:
+            sandbox.files.write(af["sandboxPath"], af["rawBytes"])
 
         # Check package availability inside E2B and install only missing allowlisted packages
         if safe_packages:

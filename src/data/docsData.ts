@@ -71,6 +71,34 @@ app.launch(share=True)`,
 ]`,
   },
   {
+    id: 'audio-upload',
+    title: 'Reading Uploaded Audio (mf.AudioUpload)',
+    summary: 'Access actual uploaded audio bytes, file-like streams, and server-verified metadata inside Python.',
+    paragraphs: [
+      'When a user uploads an audio file via mf.AudioUpload, ModelFlow validates the binary magic bytes and size (max 8 MB) on the server without trusting client-supplied metadata, transfers the file securely into the isolated E2B sandbox, and removes the temporary file immediately after execution.',
+      'Your Python function receives an UploadedAudio object that works both as a metadata dictionary (audio["name"], audio["size"], audio["mime_type"]) and as a readable binary source (audio.read_bytes(), audio.open(), audio.read(), bytes(audio), or audio.path). Supported formats: WAV, MP3, M4A/MP4 audio, OGG, and FLAC.',
+    ],
+    code: `import modelflow as mf
+
+def inspect_audio(audio):
+    data = audio.read_bytes()          # Full audio bytes
+    # Or stream it: with audio.open() as f: header = f.read(4)
+    return (
+        f"Filename: {audio.name}\\n"
+        f"File size: {audio.size} bytes\\n"
+        f"MIME type: {audio.mime_type}\\n"
+        f"Bytes read: {len(data)}\\n"
+        f"First 4 bytes (hex): {data[:4].hex()}"
+    )
+
+app = mf.Interface(
+    fn=inspect_audio,
+    inputs=mf.AudioUpload(label="Upload Audio"),
+    outputs=mf.Text(label="Audio Info"),
+)
+app.launch()`,
+  },
+  {
     id: 'output-components',
     title: 'Output Components',
     summary: 'Render predictions using all 8 structured output formats.',
