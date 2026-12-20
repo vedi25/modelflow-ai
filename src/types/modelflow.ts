@@ -117,6 +117,9 @@ export interface ExecutionOutputItem {
   height?: number;
   mode?: string;
   sizeBytes?: number;
+  durationSec?: number;
+  sampleRate?: number;
+  channels?: number;
   error?: string;
 }
 
@@ -207,6 +210,7 @@ export interface ServerHealthInfo {
   runnerVersion?: string | null;
   interfaceMetadataSupported?: boolean;
   imageSerializationSupported?: boolean;
+  audioSerializationSupported?: boolean;
   allowedPackages?: string[];
   authConfigured?: boolean;
   pickleEnabled?: boolean;

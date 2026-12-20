@@ -218,6 +218,202 @@ function ImageOutputView({ item }: { item: ExecutionOutputItem }) {
   );
 }
 
+const SAFE_AUDIO_DATA_URL_RE =
+  /^data:(audio\/(?:wav|x-wav|wave|mpeg|mp3|ogg|flac|mp4|x-m4a|webm));base64,[A-Za-z0-9+/=]+$/i;
+const RAW_BYTES_REPR_RE = /^[bB]['"]/;
+
+const AUDIO_MIME_ALIASES: Record<string, string> = {
+  'audio/x-wav': 'audio/wav',
+  'audio/wave': 'audio/wav',
+  'audio/mp3': 'audio/mpeg',
+  'audio/x-m4a': 'audio/mp4',
+};
+
+const AUDIO_EXT_BY_MIME: Record<string, string> = {
+  'audio/wav': 'wav',
+  'audio/mpeg': 'mp3',
+  'audio/ogg': 'ogg',
+  'audio/flac': 'flac',
+  'audio/mp4': 'm4a',
+  'audio/webm': 'webm',
+};
+
+export interface ResolvedAudioOutput {
+  src: string | null;
+  mimeType?: string;
+  sizeBytes?: number;
+  durationSec?: number;
+  sampleRate?: number;
+  channels?: number;
+  error?: string;
+}
+
+export function isSafeAudioUrl(val: string): boolean {
+  const s = val.trim();
+  if (s.startsWith('https://') || s.startsWith('http://')) return true;
+  return SAFE_AUDIO_DATA_URL_RE.test(s);
+}
+
+function formatAudioDuration(seconds?: number): string | null {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return null;
+  const mins = Math.floor(seconds / 60);
+  const rem = seconds - mins * 60;
+  return `${mins}:${rem.toFixed(1).padStart(4, '0')}`;
+}
+
+export function resolveAudioOutput(item: ExecutionOutputItem): ResolvedAudioOutput {
+  const rawVal = item.value;
+  let metaSource: Record<string, unknown> = item as unknown as Record<string, unknown>;
+  let candidate: string | null = null;
+
+  if (rawVal && typeof rawVal === 'object' && !Array.isArray(rawVal)) {
+    const obj = rawVal as Record<string, unknown>;
+    metaSource = { ...metaSource, ...obj };
+    const nested = obj.dataUrl ?? obj.url ?? obj.value;
+    if (typeof nested === 'string') candidate = nested.trim();
+  } else if (typeof rawVal === 'string') {
+    candidate = rawVal.trim();
+  }
+
+  let src: string | null = null;
+  let mimeFromUrl: string | undefined;
+  let error =
+    typeof metaSource.error === 'string' && metaSource.error.trim()
+      ? metaSource.error.trim()
+      : undefined;
+
+  if (candidate) {
+    const dataMatch = candidate.match(SAFE_AUDIO_DATA_URL_RE);
+    if (dataMatch) {
+      src = candidate;
+      const rawMime = dataMatch[1].toLowerCase();
+      mimeFromUrl = AUDIO_MIME_ALIASES[rawMime] || rawMime;
+    } else if (candidate.startsWith('https://') || candidate.startsWith('http://')) {
+      src = candidate;
+    } else if (RAW_BYTES_REPR_RE.test(candidate)) {
+      error =
+        'The backend returned unserialized raw audio bytes. Redeploy the latest backend/e2b_runner.py to Render to enable playable audio serialization.';
+    } else if (INTERNAL_FS_PATH_RE.test(candidate)) {
+      error = 'Local filesystem audio paths cannot be played directly. Return audio bytes or a BytesIO buffer.';
+    } else if (!error) {
+      error = 'Unsupported audio output format. Return WAV/MP3/OGG/FLAC/MP4/WebM bytes, a BytesIO buffer, or an audio URL.';
+    }
+  }
+
+  const rawMime =
+    typeof metaSource.mimeType === 'string' ? metaSource.mimeType.trim().toLowerCase() : mimeFromUrl;
+  const mimeType = rawMime ? AUDIO_MIME_ALIASES[rawMime] || rawMime : undefined;
+  const sizeBytes =
+    typeof metaSource.sizeBytes === 'number' && Number.isFinite(metaSource.sizeBytes) && metaSource.sizeBytes >= 0
+      ? Math.round(metaSource.sizeBytes)
+      : undefined;
+  const durationSec =
+    typeof metaSource.durationSec === 'number' &&
+    Number.isFinite(metaSource.durationSec) &&
+    metaSource.durationSec >= 0 &&
+    metaSource.durationSec < 86400
+      ? Number(metaSource.durationSec.toFixed(3))
+      : undefined;
+  const sampleRate =
+    typeof metaSource.sampleRate === 'number' && Number.isFinite(metaSource.sampleRate) && metaSource.sampleRate > 0
+      ? Math.round(metaSource.sampleRate)
+      : undefined;
+  const channels =
+    typeof metaSource.channels === 'number' && Number.isFinite(metaSource.channels) && metaSource.channels > 0
+      ? Math.round(metaSource.channels)
+      : undefined;
+
+  return {
+    src,
+    mimeType,
+    sizeBytes,
+    durationSec,
+    sampleRate,
+    channels,
+    error: src ? undefined : error || 'No playable audio returned.',
+  };
+}
+
+function AudioOutputView({ item }: { item: ExecutionOutputItem }) {
+  const resolved = resolveAudioOutput(item);
+  const [playFailed, setPlayFailed] = useState(false);
+
+  useEffect(() => {
+    setPlayFailed(false);
+  }, [resolved.src]);
+
+  if (!resolved.src || playFailed) {
+    return (
+      <div
+        data-testid="audio-output-error"
+        className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2"
+      >
+        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+        <span>
+          {playFailed
+            ? 'Audio data could not be decoded or played by the browser.'
+            : resolved.error || 'No playable audio returned.'}
+        </span>
+      </div>
+    );
+  }
+
+  const metaParts: string[] = [];
+  if (resolved.mimeType) metaParts.push(resolved.mimeType.replace('audio/', '').toUpperCase());
+  const durStr = formatAudioDuration(resolved.durationSec);
+  if (durStr) metaParts.push(durStr);
+  if (resolved.sampleRate) metaParts.push(`${resolved.sampleRate.toLocaleString()} Hz`);
+  if (resolved.channels) {
+    metaParts.push(resolved.channels === 1 ? 'Mono' : resolved.channels === 2 ? 'Stereo' : `${resolved.channels} ch`);
+  }
+  const sizeStr = formatImageBytes(resolved.sizeBytes);
+  if (sizeStr) metaParts.push(sizeStr);
+
+  const ext = (resolved.mimeType && AUDIO_EXT_BY_MIME[resolved.mimeType]) || 'audio';
+  const safeBaseName = (item.label || 'output')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_|_$/g, '') || 'audio_output';
+  const isDataUrl = resolved.src.startsWith('data:audio/');
+
+  return (
+    <div
+      data-testid="audio-output-container"
+      className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-50 dark:bg-slate-900/70"
+    >
+      <div className="p-3">
+        <audio
+          controls
+          preload="metadata"
+          aria-label={item.label || 'Audio output'}
+          onError={() => setPlayFailed(true)}
+          className="w-full"
+        >
+          <source src={resolved.src} type={resolved.mimeType || undefined} />
+          Your browser does not support the audio element.
+        </audio>
+      </div>
+      {(metaParts.length > 0 || isDataUrl) && (
+        <div
+          data-testid="audio-output-metadata"
+          className="px-3 py-1.5 border-t border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-950/50 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums"
+        >
+          <span>{metaParts.join(' · ') || 'Audio'}</span>
+          {isDataUrl && (
+            <a
+              href={resolved.src}
+              download={`${safeBaseName}.${ext}`}
+              className="text-indigo-600 dark:text-indigo-400 hover:underline font-sans font-medium"
+            >
+              Download
+            </a>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function OutputRenderer({ item }: { item: ExecutionOutputItem }) {
   if (item.type === 'text') {
     return (
@@ -373,14 +569,7 @@ function OutputRenderer({ item }: { item: ExecutionOutputItem }) {
   }
 
   if (item.type === 'audio') {
-    const src = typeof item.value === 'string' && isSafeMediaUrl(item.value) ? item.value : '';
-    return src ? (
-      <audio controls src={src} className="w-full" />
-    ) : (
-      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 p-4 text-xs text-slate-500">
-        Audio output: {String(item.value ?? 'No audio returned')}
-      </div>
-    );
+    return <AudioOutputView item={item} />;
   }
 
   return (

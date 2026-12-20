@@ -20,7 +20,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { PythonCodeEditor } from './PythonCodeEditor';
-import { LiveDemoRunner, resolveImageOutput } from './LiveDemoRunner';
+import { LiveDemoRunner, resolveAudioOutput, resolveImageOutput } from './LiveDemoRunner';
 import { getAuthBearerHeader } from '../lib/firebase';
 import { executePythonCode } from '../services/executionService';
 import {
@@ -903,6 +903,36 @@ app.launch(share=True)
                                 referrerPolicy="no-referrer"
                                 className="max-h-72 rounded-md mx-auto object-contain"
                               />
+                            </div>
+                            {meta && (
+                              <div className="px-3 py-1.5 border-t border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-950/50 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                                {meta}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    {(editorResult.outputs || [])
+                      .filter((o) => o.type === 'audio')
+                      .map((aud, i) => {
+                        const resolved = resolveAudioOutput(aud);
+                        if (!resolved.src) return null;
+                        const meta = [
+                          resolved.mimeType ? resolved.mimeType.replace('audio/', '').toUpperCase() : null,
+                          resolved.durationSec !== undefined ? `${resolved.durationSec.toFixed(1)}s` : null,
+                          resolved.sampleRate ? `${resolved.sampleRate.toLocaleString()} Hz` : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ');
+                        return (
+                          <div
+                            key={i}
+                            className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 overflow-hidden"
+                          >
+                            <div className="p-3">
+                              <audio controls preload="metadata" className="w-full" aria-label={aud.label || `Audio ${i + 1}`}>
+                                <source src={resolved.src} type={resolved.mimeType || undefined} />
+                              </audio>
                             </div>
                             {meta && (
                               <div className="px-3 py-1.5 border-t border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-950/50 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">

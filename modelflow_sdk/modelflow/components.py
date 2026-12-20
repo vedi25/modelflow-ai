@@ -533,18 +533,161 @@ class Image(Component):
 class Audio(Component):
     component_type = "audio"
     direction = "output"
+    MAX_AUDIO_BYTES = 8 * 1024 * 1024
+    ALLOWED_MIME_TYPES = {
+        "audio/wav",
+        "audio/mpeg",
+        "audio/ogg",
+        "audio/flac",
+        "audio/mp4",
+        "audio/webm",
+    }
+    MIME_ALIASES = {
+        "audio/x-wav": "audio/wav",
+        "audio/wave": "audio/wav",
+        "audio/mp3": "audio/mpeg",
+        "audio/x-m4a": "audio/mp4",
+    }
+    MP4_AUDIO_BRANDS = (b"M4A ", b"M4B ", b"mp41", b"mp42", b"isom", b"iso2", b"dash")
 
-    def process_output(self, result: Any) -> Dict[str, Any]:
-        if isinstance(result, dict):
-            return {"type": "audio", "label": self.label, "value": result}
-        if isinstance(result, (bytes, bytearray)):
-            encoded = base64.b64encode(result).decode("ascii")
+    @classmethod
+    def _detect_audio_mime(cls, raw: bytes) -> Optional[str]:
+        if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+            return "audio/wav"
+        if raw.startswith(b"OggS"):
+            return "audio/ogg"
+        if raw.startswith(b"fLaC"):
+            return "audio/flac"
+        if raw.startswith(b"\x1a\x45\xdf\xa3"):
+            return "audio/webm"
+        if raw.startswith(b"ID3"):
+            return "audio/mpeg"
+        if len(raw) >= 4 and raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0:
+            ver = (raw[1] >> 3) & 0x03
+            layer = (raw[1] >> 1) & 0x03
+            if ver != 1 and layer != 0:
+                return "audio/mpeg"
+        if len(raw) >= 12 and raw[4:8] == b"ftyp" and raw[8:12] in cls.MP4_AUDIO_BRANDS:
+            return "audio/mp4"
+        return None
+
+    @classmethod
+    def _normalize_mime(cls, raw_mime: Any) -> Optional[str]:
+        if not isinstance(raw_mime, str):
+            return None
+        m = raw_mime.strip().lower()
+        m = cls.MIME_ALIASES.get(m, m)
+        return m if m in cls.ALLOWED_MIME_TYPES else None
+
+    def _serialize_bytes(self, raw: bytes) -> Dict[str, Any]:
+        import io
+        import math
+        import wave
+
+        if not raw:
+            return {"type": "audio", "label": self.label, "value": None, "error": "Audio output is empty."}
+        if len(raw) > self.MAX_AUDIO_BYTES:
             return {
                 "type": "audio",
                 "label": self.label,
-                "value": f"data:audio/wav;base64,{encoded}",
+                "value": None,
+                "error": f"Encoded audio ({len(raw) // 1024} KB) exceeds the 8 MB limit.",
             }
-        return {"type": "audio", "label": self.label, "value": str(result or "")}
+        mime = self._detect_audio_mime(raw)
+        if mime is None:
+            return {
+                "type": "audio",
+                "label": self.label,
+                "value": None,
+                "error": "Unsupported audio format. Return WAV, MP3, OGG, FLAC, MP4/M4A, or WebM audio bytes.",
+            }
+        encoded = base64.b64encode(raw).decode("ascii")
+        out: Dict[str, Any] = {
+            "type": "audio",
+            "label": self.label,
+            "value": f"data:{mime};base64,{encoded}",
+            "mimeType": mime,
+            "sizeBytes": len(raw),
+        }
+        if mime == "audio/wav":
+            try:
+                with wave.open(io.BytesIO(raw), "rb") as wf:
+                    rate = int(wf.getframerate())
+                    frames = int(wf.getnframes())
+                    channels = int(wf.getnchannels())
+                    if rate > 0:
+                        out["sampleRate"] = rate
+                    if channels > 0:
+                        out["channels"] = channels
+                    if rate > 0 and frames >= 0:
+                        dur = frames / float(rate)
+                        if math.isfinite(dur):
+                            out["durationSec"] = round(dur, 3)
+            except Exception:
+                pass
+        return out
+
+    def process_output(self, result: Any) -> Dict[str, Any]:
+        if result is None:
+            return {"type": "audio", "label": self.label, "value": None, "error": "No audio returned."}
+        if isinstance(result, memoryview):
+            return self._serialize_bytes(result.tobytes())
+        if isinstance(result, (bytes, bytearray)):
+            return self._serialize_bytes(bytes(result))
+        if callable(getattr(result, "read", None)):
+            try:
+                prev_pos = result.tell() if callable(getattr(result, "tell", None)) else None
+                if callable(getattr(result, "seek", None)):
+                    result.seek(0)
+                chunk = result.read(self.MAX_AUDIO_BYTES + 1)
+                if prev_pos is not None and callable(getattr(result, "seek", None)):
+                    try:
+                        result.seek(prev_pos)
+                    except Exception:
+                        pass
+                if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                    return {"type": "audio", "label": self.label, "value": None, "error": "Audio file object must be opened in binary mode."}
+                raw = bytes(chunk) if not isinstance(chunk, memoryview) else chunk.tobytes()
+                return self._serialize_bytes(raw)
+            except Exception as exc:
+                return {"type": "audio", "label": self.label, "value": None, "error": f"Unable to read audio stream ({type(exc).__name__})."}
+        if isinstance(result, dict):
+            candidate = result.get("dataUrl") or result.get("url") or result.get("value")
+            if isinstance(candidate, str):
+                s = candidate.strip()
+                if s.startswith(("https://", "http://")):
+                    out: Dict[str, Any] = {"type": "audio", "label": self.label, "value": s}
+                elif s.startswith("data:audio/") and ";base64," in s:
+                    mime_from_url = self._normalize_mime(s[5:s.find(";base64,")])
+                    if not mime_from_url:
+                        return {"type": "audio", "label": self.label, "value": None, "error": "Unsupported audio data URL MIME type."}
+                    out = {"type": "audio", "label": self.label, "value": s, "mimeType": mime_from_url}
+                else:
+                    return {"type": "audio", "label": self.label, "value": None, "error": "Invalid or unsupported audio URL."}
+                norm_mime = self._normalize_mime(result.get("mimeType"))
+                if norm_mime:
+                    out["mimeType"] = norm_mime
+                for k in ("sizeBytes", "durationSec", "sampleRate", "channels"):
+                    if result.get(k) is not None:
+                        out[k] = result[k]
+                return out
+            if result.get("error"):
+                return {"type": "audio", "label": self.label, "value": None, "error": str(result["error"])[:300]}
+            return {"type": "audio", "label": self.label, "value": None, "error": "Invalid audio dictionary payload."}
+        if isinstance(result, str):
+            s = result.strip()
+            if s.startswith(("https://", "http://")):
+                return {"type": "audio", "label": self.label, "value": s}
+            if s.startswith("data:audio/") and ";base64," in s:
+                mime_from_url = self._normalize_mime(s[5:s.find(";base64,")])
+                if mime_from_url:
+                    return {"type": "audio", "label": self.label, "value": s, "mimeType": mime_from_url}
+            if s.startswith(("/tmp/", "/var/", "/home/", "/root/", "/app/", "/usr/", "/etc/", "/opt/")):
+                return {"type": "audio", "label": self.label, "value": None, "error": "Local filesystem paths cannot be rendered directly."}
+            if len(s) >= 2 and s[0] in ("b", "B") and s[1] in ("'", '"'):
+                return {"type": "audio", "label": self.label, "value": None, "error": "Unable to play serialized raw bytes text."}
+            return {"type": "audio", "label": self.label, "value": None, "error": "Unsupported audio output value."}
+        return {"type": "audio", "label": self.label, "value": None, "error": f"Unsupported audio output type: {type(result).__name__}."}
 
 
 class JSON(Component):
