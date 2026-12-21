@@ -214,6 +214,11 @@ export interface ServerHealthInfo {
   audioUploadBytesSupported?: boolean;
   imageUploadBytesSupported?: boolean;
   fileUploadBytesSupported?: boolean;
+  pdfTextExtractionSupported?: boolean;
+  defaultSandboxPackages?: string[];
+  e2bProbePypdfAvailable?: boolean | null;
+  e2bProbePypdfVersion?: string | null;
+  e2bProbePypdfError?: string | null;
   allowedPackages?: string[];
   authConfigured?: boolean;
   pickleEnabled?: boolean;

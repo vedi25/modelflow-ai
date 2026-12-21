@@ -26,13 +26,14 @@ import time
 import types
 from typing import Any, Dict, List, Optional, Sequence
 
-RUNNER_VERSION = "2.7.0"
+RUNNER_VERSION = "2.8.0"
 INTERFACE_METADATA_SUPPORTED = True
 IMAGE_SERIALIZATION_SUPPORTED = True
 AUDIO_SERIALIZATION_SUPPORTED = True
 AUDIO_UPLOAD_BYTES_SUPPORTED = True
 IMAGE_UPLOAD_BYTES_SUPPORTED = True
 FILE_UPLOAD_BYTES_SUPPORTED = True
+PDF_TEXT_EXTRACTION_SUPPORTED = True
 
 ALLOWED_PACKAGES = {
     "numpy",
@@ -45,12 +46,22 @@ ALLOWED_PACKAGES = {
     "statsmodels",
     "sympy",
     "tabulate",
+    "pypdf",
 }
 
 PACKAGE_IMPORT_MAP = {
     "scikit-learn": "sklearn",
     "pillow": "PIL",
+    "pypdf": "pypdf",
 }
+
+PACKAGE_INSTALL_SPECS = {
+    "pypdf": "pypdf>=5.0.0,<7.0.0",
+}
+
+DEFAULT_SANDBOX_PACKAGES: tuple[str, ...] = ("pypdf",)
+_PYPDF_VERSION_MARKER = "__MODELFLOW_PYPDF_VERSION__:"
+_PYPDF_CODE_RE = re.compile(r"\bpypdf\b")
 
 PKG_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,40}$")
 MAX_OUTPUT_CHARS = 16_000
@@ -1397,6 +1408,69 @@ def validate_requested_packages(packages: Optional[Sequence[str]]) -> List[str]:
     return validated
 
 
+def _execution_requires_pypdf(
+    code: str,
+    safe_packages: Sequence[str],
+    staged_files: Sequence[Dict[str, Any]],
+) -> bool:
+    if "pypdf" in safe_packages:
+        return True
+    if any(str(f.get("extension") or "").lower() == ".pdf" for f in staged_files):
+        return True
+    return bool(_PYPDF_CODE_RE.search(code or ""))
+
+
+def _build_package_install_script(
+    packages: Sequence[str],
+    check_pypdf_version: bool = True,
+) -> str:
+    """Build an allowlisted pip check/install snippet executed inside a fresh E2B sandbox."""
+    validated: List[tuple[str, str, str]] = []
+    seen = set()
+    for raw in packages:
+        pkg = str(raw).strip().lower()
+        if pkg in seen:
+            continue
+        if pkg not in ALLOWED_PACKAGES:
+            raise ValueError(f"Package '{raw}' is not permitted.")
+        seen.add(pkg)
+        mod = PACKAGE_IMPORT_MAP.get(pkg, pkg.replace("-", "_"))
+        spec = PACKAGE_INSTALL_SPECS.get(pkg, pkg)
+        validated.append((pkg, mod, spec))
+
+    lines = [
+        "import importlib.util, subprocess, sys",
+        f"_pairs = {repr(validated)}",
+        "_missing = [spec for _, mod, spec in _pairs if importlib.util.find_spec(mod) is None]",
+        "if _missing:",
+        "    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', '--no-input', '--disable-pip-version-check'] + _missing)",
+    ]
+    if check_pypdf_version:
+        lines.extend(
+            [
+                "if importlib.util.find_spec('pypdf') is not None:",
+                "    import pypdf as _mf_pypdf",
+                f"    print({repr(_PYPDF_VERSION_MARKER)} + str(getattr(_mf_pypdf, '__version__', 'unknown')))",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _extract_pypdf_version_from_execution(execution: Any) -> Optional[str]:
+    logs = getattr(execution, "logs", None)
+    raw_out = getattr(logs, "stdout", None) or [] if logs is not None else []
+    text = "".join(str(line) for line in raw_out)
+    text_attr = getattr(execution, "text", None)
+    if text_attr:
+        text = f"{text}\n{text_attr}"
+    for line in text.splitlines():
+        if _PYPDF_VERSION_MARKER in line:
+            ver = line.split(_PYPDF_VERSION_MARKER, 1)[1].strip()
+            if ver:
+                return ver[:40]
+    return None
+
+
 def detect_audio_mime_from_bytes(raw_bytes: bytes) -> Optional[str]:
     """Identify supported audio MIME type strictly from binary magic bytes."""
     if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE":
@@ -2268,29 +2342,53 @@ def execute_in_e2b(
         for ff in staged_files:
             sandbox.files.write(ff["sandboxPath"], ff["rawBytes"])
 
-        # Check package availability inside E2B and install only missing allowlisted packages
-        if safe_packages:
-            check_pairs = [(pkg, PACKAGE_IMPORT_MAP.get(pkg, pkg.replace("-", "_"))) for pkg in safe_packages]
-            install_script = (
-                "import importlib.util, subprocess, sys\n"
-                f"_pairs = {repr(check_pairs)}\n"
-                "_missing = [pkg for pkg, mod in _pairs if importlib.util.find_spec(mod) is None]\n"
-                "if _missing:\n"
-                "    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', '--no-input'] + _missing)\n"
-            )
-            install_exec = sandbox.run_code(install_script, timeout=min(45, sandbox_ttl - 5))
-            if getattr(install_exec, "error", None) is not None:
-                err_msg = _scrub_secret(str(getattr(install_exec.error, "value", "Dependency installation failed.")), api_key)
-                return {
-                    "ok": False,
-                    "engine": "e2b",
-                    "errorType": "DependencyInstallError",
-                    "error": err_msg,
-                    "durationMs": round((time.perf_counter() - start) * 1000, 2),
-                }
+        # Ensure default sandbox packages (pypdf) and any explicitly requested allowlisted packages
+        # are installed inside this fresh E2B sandbox (never relying solely on the Render container).
+        required_packages = list(safe_packages)
+        requires_pypdf = _execution_requires_pypdf(code, safe_packages, staged_files)
+        if requires_pypdf and "pypdf" not in required_packages:
+            required_packages.append("pypdf")
+        default_only_packages = [pkg for pkg in DEFAULT_SANDBOX_PACKAGES if pkg not in required_packages]
+        install_packages = required_packages + default_only_packages
+
+        pypdf_available: Optional[bool] = None
+        pypdf_version: Optional[str] = None
+        if install_packages:
+            install_script = _build_package_install_script(install_packages, check_pypdf_version=True)
+            install_exec = sandbox.run_code(install_script, timeout=min(45, max(15, sandbox_ttl - 5)))
+            install_err = getattr(install_exec, "error", None)
+            if install_err is not None:
+                if required_packages:
+                    err_msg = _scrub_secret(str(getattr(install_err, "value", "Dependency installation failed.")), api_key)
+                    return {
+                        "ok": False,
+                        "engine": "e2b",
+                        "errorType": "DependencyInstallError",
+                        "error": err_msg,
+                        "pypdfAvailable": False if requires_pypdf else None,
+                        "durationMs": round((time.perf_counter() - start) * 1000, 2),
+                    }
+                pypdf_available = False
+            else:
+                pypdf_version = _extract_pypdf_version_from_execution(install_exec)
+                if pypdf_version is not None:
+                    pypdf_available = True
+                elif requires_pypdf:
+                    return {
+                        "ok": False,
+                        "engine": "e2b",
+                        "errorType": "DependencyInstallError",
+                        "error": "pypdf could not be imported inside the E2B sandbox after installation.",
+                        "pypdfAvailable": False,
+                        "durationMs": round((time.perf_counter() - start) * 1000, 2),
+                    }
 
         execution = sandbox.run_code(bootstrap_script, timeout=safe_timeout)
         result = _extract_result_from_execution(execution, api_key)
+        if pypdf_available is not None:
+            result["pypdfAvailable"] = pypdf_available
+        if pypdf_version is not None:
+            result["pypdfVersion"] = pypdf_version
         result["durationMs"] = round((time.perf_counter() - start) * 1000, 2)
         return result
     except Exception as exc:
@@ -2319,7 +2417,7 @@ def execute_in_e2b(
 
 
 def run_e2b_health_probe(timeout_sec: int = 15) -> Dict[str, Any]:
-    """Create a real ephemeral E2B sandbox, run a harmless Python test, and clean it up."""
+    """Create a real ephemeral E2B sandbox, run a harmless Python test, verify pypdf, and clean it up."""
     api_key = os.environ.get("E2B_API_KEY", "").strip()
     if not api_key:
         return {
@@ -2347,7 +2445,7 @@ def run_e2b_health_probe(timeout_sec: int = 15) -> Dict[str, Any]:
     try:
         sandbox = Sandbox.create(
             api_key=api_key,
-            timeout=max(30, safe_timeout + 15),
+            timeout=max(45, safe_timeout + 30),
             metadata={"app": "modelflow-ai", "mode": "health-probe"},
         )
         execution = sandbox.run_code("print(2 + 2)", timeout=safe_timeout)
@@ -2375,12 +2473,36 @@ def run_e2b_health_probe(timeout_sec: int = 15) -> Dict[str, Any]:
                 "error": "E2B sandbox probe returned unexpected output.",
                 "durationMs": duration_ms,
             }
-        return {
+
+        # Verify default PDF library (pypdf) inside this fresh E2B sandbox
+        pypdf_available = False
+        pypdf_version: Optional[str] = None
+        pypdf_error: Optional[str] = None
+        try:
+            pypdf_script = _build_package_install_script(DEFAULT_SANDBOX_PACKAGES, check_pypdf_version=True)
+            pypdf_exec = sandbox.run_code(pypdf_script, timeout=min(25, max(15, safe_timeout)))
+            pypdf_err = getattr(pypdf_exec, "error", None)
+            if pypdf_err is not None:
+                pypdf_error = _scrub_secret(str(getattr(pypdf_err, "value", "pypdf installation failed.")), api_key)[:300]
+            else:
+                pypdf_version = _extract_pypdf_version_from_execution(pypdf_exec)
+                pypdf_available = pypdf_version is not None
+                if not pypdf_available:
+                    pypdf_error = "pypdf could not be imported inside the fresh E2B sandbox."
+        except Exception as pypdf_exc:
+            pypdf_error = _scrub_secret(f"{type(pypdf_exc).__name__}: {pypdf_exc}", api_key)[:300]
+
+        probe_result: Dict[str, Any] = {
             "ok": True,
             "verified": True,
             "engine": "e2b",
-            "durationMs": duration_ms,
+            "durationMs": round((time.perf_counter() - start) * 1000, 2),
+            "pypdfAvailable": pypdf_available,
+            "pypdfVersion": pypdf_version,
         }
+        if pypdf_error:
+            probe_result["pypdfError"] = pypdf_error
+        return probe_result
     except Exception as exc:
         err_name = type(exc).__name__
         err_msg = _scrub_secret(str(exc), api_key)

@@ -131,12 +131,14 @@ app.launch()`,
   {
     id: 'file-upload',
     title: 'Reading Uploaded Files (mf.FileUpload)',
-    summary: 'Access actual uploaded file bytes, ZIP/DOCX contents, and server-verified metadata inside Python.',
+    summary: 'Access actual uploaded file bytes, PDF text (pypdf), ZIP/DOCX contents, and server-verified metadata inside Python.',
     paragraphs: [
       'When a user uploads a file via mf.FileUpload, ModelFlow validates the file extension, content signature/structure (UTF-8, JSON, %PDF-, ZIP/OOXML), and size (max 8 MB to fit the 12 MB JSON request limit) on the server, stages the bytes securely into ephemeral E2B storage via sandbox.files.write(), and removes the temp file after execution.',
-      'Your Python function receives an UploadedFile object supporting metadata dict keys (file["name"], file["size"], file["type"], file["mime_type"]) and binary/file-like APIs (file.read_bytes(), file.open(), file.read(), bytes(file), and file.path). Supported formats: TXT, CSV, JSON, PDF, DOCX, XLSX, PPTX, and ZIP.',
+      'Your Python function receives an UploadedFile object supporting metadata dict keys (file["name"], file["size"], file["type"], file["mime_type"]) and binary/file-like APIs (file.read_bytes(), file.open(), file.read(), bytes(file), and file.path). Supported formats: TXT, CSV, JSON, PDF, DOCX, XLSX, PPTX, and ZIP. Every fresh E2B sandbox ensures pypdf is available so you can extract PDF text with pypdf.PdfReader(io.BytesIO(data)).',
     ],
-    code: `import zipfile
+    code: `import io
+import zipfile
+import pypdf
 import modelflow as mf
 
 def inspect_file(file):
@@ -146,7 +148,11 @@ def inspect_file(file):
         "mime_type": file.mime_type,
         "bytes": len(data),
     }
-    if file.name.lower().endswith(".docx"):
+    if file.name.lower().endswith(".pdf"):
+        reader = pypdf.PdfReader(io.BytesIO(data))
+        info["pages"] = len(reader.pages)
+        info["text"] = "\\n".join((p.extract_text() or "") for p in reader.pages)[:4000]
+    elif file.name.lower().endswith(".docx"):
         with zipfile.ZipFile(file) as zf:
             info["entries"] = len(zf.namelist())
             info["has_document_xml"] = "word/document.xml" in zf.namelist()

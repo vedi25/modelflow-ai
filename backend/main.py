@@ -30,10 +30,12 @@ from backend.e2b_runner import (
     ALLOWED_PACKAGES,
     AUDIO_SERIALIZATION_SUPPORTED,
     AUDIO_UPLOAD_BYTES_SUPPORTED,
+    DEFAULT_SANDBOX_PACKAGES,
     FILE_UPLOAD_BYTES_SUPPORTED,
     IMAGE_SERIALIZATION_SUPPORTED,
     IMAGE_UPLOAD_BYTES_SUPPORTED,
     INTERFACE_METADATA_SUPPORTED,
+    PDF_TEXT_EXTRACTION_SUPPORTED,
     RUNNER_VERSION,
     execute_in_e2b,
     is_e2b_api_key_configured,
@@ -72,6 +74,9 @@ _E2B_PROBE_STATE: Dict[str, Any] = {
     "durationMs": None,
     "errorType": None,
     "error": None,
+    "pypdfAvailable": None,
+    "pypdfVersion": None,
+    "pypdfError": None,
 }
 
 
@@ -80,6 +85,9 @@ def _update_probe_state(
     duration_ms: Optional[float] = None,
     error_type: Optional[str] = None,
     error: Optional[str] = None,
+    pypdf_available: Optional[bool] = None,
+    pypdf_version: Optional[str] = None,
+    pypdf_error: Optional[str] = None,
 ) -> Dict[str, Any]:
     with _PROBE_LOCK:
         _E2B_PROBE_STATE["status"] = status
@@ -88,6 +96,10 @@ def _update_probe_state(
         _E2B_PROBE_STATE["durationMs"] = duration_ms
         _E2B_PROBE_STATE["errorType"] = error_type
         _E2B_PROBE_STATE["error"] = error[:300] if isinstance(error, str) else None
+        if pypdf_available is not None:
+            _E2B_PROBE_STATE["pypdfAvailable"] = bool(pypdf_available)
+            _E2B_PROBE_STATE["pypdfVersion"] = pypdf_version[:40] if isinstance(pypdf_version, str) else None
+            _E2B_PROBE_STATE["pypdfError"] = pypdf_error[:300] if isinstance(pypdf_error, str) else None
         return dict(_E2B_PROBE_STATE)
 
 
@@ -99,13 +111,22 @@ def _get_probe_snapshot() -> Dict[str, Any]:
 def _run_and_record_probe() -> Dict[str, Any]:
     res = run_e2b_health_probe(timeout_sec=min(15, EXECUTION_TIMEOUT_SEC))
     if res.get("ok") and res.get("verified"):
-        state = _update_probe_state("passed", duration_ms=res.get("durationMs"))
+        state = _update_probe_state(
+            "passed",
+            duration_ms=res.get("durationMs"),
+            pypdf_available=res.get("pypdfAvailable"),
+            pypdf_version=res.get("pypdfVersion"),
+            pypdf_error=res.get("pypdfError"),
+        )
     else:
         state = _update_probe_state(
             "failed",
             duration_ms=res.get("durationMs"),
             error_type=res.get("errorType"),
             error=res.get("error"),
+            pypdf_available=False if res.get("pypdfAvailable") is False else None,
+            pypdf_version=None,
+            pypdf_error=res.get("pypdfError"),
         )
     return {**res, "probe": state}
 
@@ -252,6 +273,11 @@ def health() -> Dict[str, Any]:
         "audioUploadBytesSupported": AUDIO_UPLOAD_BYTES_SUPPORTED,
         "imageUploadBytesSupported": IMAGE_UPLOAD_BYTES_SUPPORTED,
         "fileUploadBytesSupported": FILE_UPLOAD_BYTES_SUPPORTED,
+        "pdfTextExtractionSupported": PDF_TEXT_EXTRACTION_SUPPORTED,
+        "defaultSandboxPackages": sorted(DEFAULT_SANDBOX_PACKAGES),
+        "e2bProbePypdfAvailable": probe["pypdfAvailable"],
+        "e2bProbePypdfVersion": probe["pypdfVersion"],
+        "e2bProbePypdfError": probe["pypdfError"],
         "authConfigured": _validate_secret_config(),
         "pythonVersion": f"Python {sys.version.split()[0]}",
         "allowedPackages": sorted(ALLOWED_PACKAGES),
@@ -384,7 +410,12 @@ def execute_code(
         _EXEC_SEMAPHORE.release()
 
     if result.get("ok"):
-        _update_probe_state("passed", duration_ms=result.get("durationMs"))
+        _update_probe_state(
+            "passed",
+            duration_ms=result.get("durationMs"),
+            pypdf_available=result.get("pypdfAvailable"),
+            pypdf_version=result.get("pypdfVersion"),
+        )
     elif result.get("errorType") in ("E2BNotConfigured", "E2BSDKMissing", "E2BServiceError"):
         _update_probe_state(
             "failed",

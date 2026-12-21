@@ -329,7 +329,8 @@ def test_server_validation_limits_non_interference_and_mocked_e2b():
         assert res["ok"] is True and len(writes) == 1
         assert writes[0][0].startswith("/tmp/mf_file_in_") and writes[0][0].endswith(".docx")
         assert writes[0][1] == docx
-        assert docx_b64 not in run_codes[0], "Base64 file must NOT be embedded in run_code script"
+        assert len(run_codes) >= 2 and "pypdf" in run_codes[0]
+        assert all(docx_b64 not in rc for rc in run_codes), "Base64 file must NOT be embedded in any run_code script"
         assert killed["count"] == 1
 
         # Invalid file fails with ValidationError before creating sandbox

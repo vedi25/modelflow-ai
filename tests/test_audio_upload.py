@@ -382,8 +382,8 @@ def test_execute_in_e2b_uses_files_write_and_kills_sandbox():
         assert len(writes) == 1
         assert writes[0][0].startswith("/tmp/mf_audio_in_") and writes[0][0].endswith(".m4a")
         assert writes[0][1] == m4a
-        assert len(run_codes) == 1
-        assert m4a_b64 not in run_codes[0], "Raw base64 audio must NOT be embedded in run_code script"
+        assert len(run_codes) >= 2 and "pypdf" in run_codes[0]
+        assert all(m4a_b64 not in rc for rc in run_codes), "Raw base64 audio must NOT be embedded in any run_code script"
         assert killed["count"] == 1, "Sandbox must always be killed"
 
         # Invalid audio must fail with ValidationError BEFORE creating sandbox

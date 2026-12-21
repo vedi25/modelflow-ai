@@ -266,13 +266,16 @@ def test_stale_modelflow_module_reset():
 
 
 def test_health_capability_flags_and_proxy_flow():
-    assert e2b_runner.RUNNER_VERSION == "2.7.0"
+    assert e2b_runner.RUNNER_VERSION == "2.8.0"
     assert e2b_runner.INTERFACE_METADATA_SUPPORTED is True
     assert e2b_runner.IMAGE_SERIALIZATION_SUPPORTED is True
     assert e2b_runner.AUDIO_SERIALIZATION_SUPPORTED is True
     assert e2b_runner.AUDIO_UPLOAD_BYTES_SUPPORTED is True
     assert e2b_runner.IMAGE_UPLOAD_BYTES_SUPPORTED is True
     assert e2b_runner.FILE_UPLOAD_BYTES_SUPPORTED is True
+    assert e2b_runner.PDF_TEXT_EXTRACTION_SUPPORTED is True
+    assert "pypdf" in e2b_runner.ALLOWED_PACKAGES
+    assert "pypdf" in e2b_runner.DEFAULT_SANDBOX_PACKAGES
 
     main_src = open(os.path.join(REPO_ROOT, "backend/main.py"), encoding="utf-8").read()
     assert "version=RUNNER_VERSION" in main_src
@@ -283,6 +286,10 @@ def test_health_capability_flags_and_proxy_flow():
     assert '"audioUploadBytesSupported": AUDIO_UPLOAD_BYTES_SUPPORTED' in main_src
     assert '"imageUploadBytesSupported": IMAGE_UPLOAD_BYTES_SUPPORTED' in main_src
     assert '"fileUploadBytesSupported": FILE_UPLOAD_BYTES_SUPPORTED' in main_src
+    assert '"pdfTextExtractionSupported": PDF_TEXT_EXTRACTION_SUPPORTED' in main_src
+    assert '"defaultSandboxPackages": sorted(DEFAULT_SANDBOX_PACKAGES)' in main_src
+    assert '"e2bProbePypdfAvailable": probe["pypdfAvailable"]' in main_src
+    assert '"e2bProbePypdfVersion": probe["pypdfVersion"]' in main_src
     assert '"pickleEnabled": False' in main_src
 
     try:
@@ -295,6 +302,9 @@ def test_health_capability_flags_and_proxy_flow():
         health_data = fastapi_main.health()
         assert health_data["runnerVersion"] == e2b_runner.RUNNER_VERSION
         assert health_data["interfaceMetadataSupported"] is True
+        assert health_data["pdfTextExtractionSupported"] is True
+        assert "pypdf" in health_data["allowedPackages"]
+        assert "pypdf" in health_data["defaultSandboxPackages"]
         assert health_data["pickleEnabled"] is False
 
     server_src = open(os.path.join(REPO_ROOT, "server.ts"), encoding="utf-8").read()

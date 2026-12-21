@@ -450,7 +450,8 @@ def test_server_validation_limits_and_mocked_e2b():
         assert res["ok"] is True and len(writes) == 1
         assert writes[0][0].startswith("/tmp/mf_image_in_") and writes[0][0].endswith(".png")
         assert writes[0][1] == png
-        assert png_b64 not in run_codes[0], "Base64 image must NOT be embedded in run_code script"
+        assert len(run_codes) >= 2 and "pypdf" in run_codes[0]
+        assert all(png_b64 not in rc for rc in run_codes), "Base64 image must NOT be embedded in any run_code script"
         assert killed["count"] == 1
 
         # Invalid image fails with ValidationError before creating sandbox
